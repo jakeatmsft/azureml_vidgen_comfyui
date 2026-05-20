@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WEB_SUBMIT_SCRIPT="$ROOT_DIR/azureml/web_submit.py"
+
+append_arg() {
+  local env_name="$1"
+  local flag="$2"
+  local value="${!env_name:-}"
+  if [[ -n "$value" ]]; then
+    CMD+=("$flag" "$value")
+  fi
+}
+
+PORT_VALUE="${PORT:-${WEB_SUBMIT_PORT:-8080}}"
+HOST_VALUE="${WEB_SUBMIT_HOST:-0.0.0.0}"
+
+CMD=(
+  python
+  "$WEB_SUBMIT_SCRIPT"
+  --host "$HOST_VALUE"
+  --port "$PORT_VALUE"
+)
+
+append_arg WEB_SUBMIT_SUBSCRIPTION_ID --subscription-id
+append_arg WEB_SUBMIT_RESOURCE_GROUP --resource-group
+append_arg WEB_SUBMIT_WORKSPACE_NAME --workspace-name
+append_arg WEB_SUBMIT_COMPUTE --compute
+append_arg WEB_SUBMIT_ENVIRONMENT_NAME --environment-name
+append_arg WEB_SUBMIT_ENVIRONMENT_ID --environment-id
+append_arg WEB_SUBMIT_ENVIRONMENT_VERSION --environment-version
+append_arg WEB_SUBMIT_WORKFLOW --workflow
+append_arg WEB_SUBMIT_CODE_PATH --code-path
+append_arg WEB_SUBMIT_CODE_VERSION --code-version
+append_arg WEB_SUBMIT_MODELS_PATH --models-path
+append_arg WEB_SUBMIT_MODELS_VERSION --models-version
+append_arg WEB_SUBMIT_REMOTE_ROOT --remote-root
+append_arg WEB_SUBMIT_STORAGE_ACCOUNT --storage-account
+append_arg WEB_SUBMIT_STORAGE_CONTAINER --storage-container
+append_arg WEB_SUBMIT_UPLOAD_PREFIX --upload-prefix
+append_arg WEB_SUBMIT_WIDTH --width
+append_arg WEB_SUBMIT_HEIGHT --height
+append_arg WEB_SUBMIT_FPS --fps
+append_arg WEB_SUBMIT_STEPS --steps
+append_arg WEB_SUBMIT_CFG --cfg
+append_arg WEB_SUBMIT_SAMPLER_NAME --sampler-name
+append_arg WEB_SUBMIT_SCHEDULER --scheduler
+append_arg WEB_SUBMIT_DENOISE --denoise
+append_arg WEB_SUBMIT_BATCH_SIZE --batch-size
+append_arg WEB_SUBMIT_FILENAME_PREFIX --filename-prefix
+append_arg WEB_SUBMIT_DURATION_SECONDS --duration-seconds
+append_arg WEB_SUBMIT_NEGATIVE_PROMPT --negative-prompt
+append_arg WEB_SUBMIT_SAS_TTL_HOURS --sas-ttl-hours
+append_arg WEB_SUBMIT_MAX_UPLOAD_MB --max-upload-mb
+
+CMD+=("$@")
+
+exec "${CMD[@]}"

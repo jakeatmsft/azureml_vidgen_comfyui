@@ -1,0 +1,5 @@
+aiohttp>=3.11.8
+azure-ai-ml
+azure-identity
+azure-storage-blob
+Pillow

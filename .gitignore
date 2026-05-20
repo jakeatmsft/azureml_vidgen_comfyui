@@ -8,3 +8,5 @@
 # other env variable definitions
 .env
 *.env
+*.safetensors
+*.pyc
