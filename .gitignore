@@ -10,3 +10,6 @@
 *.env
 *.safetensors
 *.pyc
+
+# Local backups of nested git metadata when vendoring code
+.git_backups/
