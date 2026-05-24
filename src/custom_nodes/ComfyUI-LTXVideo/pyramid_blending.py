@@ -10,7 +10,6 @@ from kornia.geometry.transform.pyramid import (
     build_pyramid,
     find_next_powerof_two,
     is_powerof_two,
-    pad,
 )
 from torch import Tensor
 
@@ -18,6 +17,14 @@ from .nodes_registry import comfy_node
 
 _CHUNK_SIZE = 8
 _MASK_LOW_RES_LONG_SIDE = 64
+
+
+def _pad(image: torch.Tensor, padding: tuple[int, int, int, int], border_type: str) -> torch.Tensor:
+    try:
+        from kornia.geometry.transform.pyramid import pad as kornia_pad
+    except ImportError:
+        return F.pad(image, padding, mode=border_type)
+    return kornia_pad(image, padding, border_type)
 
 
 def _pad_for_laplacian(image: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
@@ -28,7 +35,7 @@ def _pad_for_laplacian(image: torch.Tensor) -> tuple[torch.Tensor, tuple[int, in
     if not (is_powerof_two(h) and is_powerof_two(w)):
         pad_right = find_next_powerof_two(w) - w
         pad_down = find_next_powerof_two(h) - h
-        image = pad(image, (0, pad_right, 0, pad_down), "reflect")
+        image = _pad(image, (0, pad_right, 0, pad_down), "reflect")
     return image, (pad_right, pad_down)
 
 
@@ -41,7 +48,7 @@ def _gaussian_pyramid(
     h, w = images.shape[2], images.shape[3]
     if not (is_powerof_two(w) and is_powerof_two(h)):
         padding = (0, find_next_powerof_two(w) - w, 0, find_next_powerof_two(h) - h)
-        images = pad(images, padding, border_type)
+        images = _pad(images, padding, border_type)
     return build_pyramid(images, max_level, border_type, align_corners)
 
 
