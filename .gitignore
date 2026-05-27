@@ -10,3 +10,5 @@
 *.env
 *.safetensors
 *.pyc
+/.git_backups
+/azureml/.upload_code
