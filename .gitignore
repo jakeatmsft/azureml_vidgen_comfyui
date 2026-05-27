@@ -10,3 +10,8 @@
 *.env
 *.safetensors
 *.pyc
+
+# Local backups of nested git metadata when vendoring code
+*.mp4
+.git_backups/
+azureml/.upload_code/
