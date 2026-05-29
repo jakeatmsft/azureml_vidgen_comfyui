@@ -1,4 +1,6 @@
-# cui_vid
+# AzureML Video Generation w/ Comfyui
+
+<img width="1670" height="1420" alt="image" src="https://github.com/user-attachments/assets/d8e3b158-f214-4136-8ecf-08b3a1a3df18" />
 
 This repo vendors ComfyUI under `src/` and keeps the AzureML submit/runtime helpers under `azureml/`.
 
