@@ -55,7 +55,7 @@ def download_file(url: str, destination: Path) -> None:
 def copy_configs(source_root: Path, models_dir: Path) -> None:
     source = source_root / "models" / "configs"
     if not source.is_dir():
-        raise FileNotFoundError(f"Could not find the model config directory at {source}")
+        return
     destination = models_dir / "configs"
     destination.mkdir(parents=True, exist_ok=True)
     for config_path in sorted(source.glob("*.yaml")):

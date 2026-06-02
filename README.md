@@ -1,22 +1,22 @@
 # cui_vid
 
-This repo keeps the ComfyUI app under `src/` and the AzureML submission helpers under `azureml/`.
-
-If you want the full upstream ComfyUI documentation, see `src/README.md`.
-If you want the AzureML submission details, see `azureml/README.md`.
+This repo vendors ComfyUI under `src/` and keeps the AzureML submit/runtime helpers under `azureml/`.
 
 ## Repo Layout
 
-- `src/`: ComfyUI app code, local models, inputs, and outputs
-- `azureml/`: AzureML workflows, packaging, and submission scripts
+- `src/`: ComfyUI app, vendored custom nodes, local models, inputs, outputs
+- `azureml/`: workflow profiles, AzureML packaging, submission scripts, local submit portal
+- `deploy/`: container packaging for the submit portal
 
 Important local paths:
 
 - Models: `src/models/`
-- Input files: `src/input/`
-- Output files: `src/output/`
+- Inputs: `src/input/`
+- Outputs: `src/output/`
+- Blueprint workflows: `src/blueprints/`
+- LTX custom nodes: `src/custom_nodes/ComfyUI-LTXVideo/`
 
-The large model binaries are not stored in git. Download them into `src/models/...`.
+Large model binaries are not checked in. The repo ignores `*.safetensors`, so keep local model files under `src/models/...`.
 
 ## Quick Start
 
@@ -28,36 +28,54 @@ cd src
 python main.py
 ```
 
-## Model Downloads
+## Workflow Profiles
 
-The repo already includes the config YAMLs in `src/models/configs/`. For the WAN workflows in this repo, you mainly need the large model binaries in:
+The repo now ships two submission profiles:
 
-- `src/models/diffusion_models/`
-- `src/models/text_encoders/`
-- `src/models/vae/`
+- `ltx`
+  - Workflow: `src/blueprints/Text to Video (LTX-2.3).json`
+  - Defaults: `960x544`, `24 fps`, optional reference image
+  - AzureML environment name: `comfyui-ltx-cu128`
+- `wan`
+  - Workflow: `azureml/workflows/image_to_video_wan22_i2v_api.json`
+  - Defaults: `768x768`, `16 fps`, required reference image
+  - AzureML environment name: `comfyui-wan-cu128`
 
-Create the folders if needed:
+`python azureml/web_submit.py` now exposes a model selector and the video gallery defaults to completed LTX jobs.
 
-```bash
-mkdir -p src/models/diffusion_models src/models/text_encoders src/models/vae
+## AzureML Job Submission
+
+`azureml/register_and_submit.py` is the direct CLI entry point and `azureml/web_submit.py` is a thin portal over the same submit backend. Both end up creating one AzureML command job with mounted code, models, and generated outputs; the portal adds an optional blob upload step for the reference image.
+
+```mermaid
+flowchart LR
+    CLI["CLI<br/>azureml/register_and_submit.py"] --> Submit["AzureML submit backend<br/>create_job_submission(...)"]
+    Portal["Portal<br/>azureml/web_submit.py"] --> Upload["Upload reference image<br/>(optional) to Blob storage<br/>and mint SAS URL"]
+    Upload --> Submit
+    Code["Code input<br/>workspaceblobstore/.../code/&lt;version&gt;/"] --> Submit
+    Models["Models input<br/>workspaceblobstore/.../models/&lt;profile&gt;/&lt;version&gt;/<br/>or auto-staged from src/models"] --> Submit
+    Env["Environment<br/>azureml:comfyui-&lt;profile&gt;-cu128:&lt;version&gt;"] --> Submit
+    Submit --> Job["AzureML command job"]
+    Job --> Runner["Runner<br/>bootstrap_ltx_and_run.py or run_workflow_job.py"]
+    Runner --> Output["Outputs<br/>workspaceblobstore/azureml/&lt;job-name&gt;/generated/"]
 ```
 
-If you prefer downloading in a browser, use the same URLs below and save each file to the listed destination path.
+Detailed commands, remote asset layout, and portal overrides are documented in `azureml/README.md`.
 
-### Web Submit / Image-to-Video
+## Local Model Files
 
-The default `python azureml/web_submit.py` flow uses `azureml/workflows/image_to_video_wan22_i2v_api.json`.
+### WAN 2.2
 
-Required files:
+Required files for the WAN image-to-video workflow:
 
 - `src/models/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors`
 - `src/models/diffusion_models/wan2.2_i2v_low_noise_14B_fp8_scaled.safetensors`
 - `src/models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors`
 - `src/models/vae/wan_2.1_vae.safetensors`
 
-Download with `curl`:
-
 ```bash
+mkdir -p src/models/diffusion_models src/models/text_encoders src/models/vae
+
 curl -L "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/main/split_files/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors" \
   -o "src/models/diffusion_models/wan2.2_i2v_high_noise_14B_fp8_scaled.safetensors"
 
@@ -71,31 +89,45 @@ curl -L "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/resolve/mai
   -o "src/models/vae/wan_2.1_vae.safetensors"
 ```
 
-### AzureML Text-to-Video Job
+### LTX 2.3
 
-The default `python azureml/register_and_submit.py` flow uses `azureml/workflows/text_to_video_wan22_5b_api.json`.
+Required files for the default LTX 2.3 submission workflow:
 
-Required files:
+- `src/models/checkpoints/ltx-2.3-22b-dev.safetensors`
+- `src/models/loras/ltxv/ltx2/ltx-2.3-22b-distilled-lora-384-1.1.safetensors`
+- `src/models/latent_upscale_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors`
+- `src/models/text_encoders/comfy_gemma_3_12B_it.safetensors`
 
-- `src/models/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors`
-- `src/models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors`
-- `src/models/vae/wan2.2_vae.safetensors`
-
-Download with `curl`:
+The workflow also reuses `ltx-2.3-22b-dev.safetensors` for the audio VAE loader, so you do not need a second checkpoint copy.
 
 ```bash
-curl -L "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_repackaged/resolve/main/split_files/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors" \
-  -o "src/models/diffusion_models/wan2.2_ti2v_5B_fp16.safetensors"
+mkdir -p src/models/checkpoints src/models/loras/ltxv/ltx2 src/models/latent_upscale_models src/models/text_encoders
 
-curl -L "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_repackaged/resolve/main/split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors" \
-  -o "src/models/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"
+curl -L "https://huggingface.co/Lightricks/LTX-2.3/resolve/main/ltx-2.3-22b-dev.safetensors" \
+  -o "src/models/checkpoints/ltx-2.3-22b-dev.safetensors"
 
-curl -L "https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_repackaged/resolve/main/split_files/vae/wan2.2_vae.safetensors" \
-  -o "src/models/vae/wan2.2_vae.safetensors"
+curl -L "https://huggingface.co/Lightricks/LTX-2.3/resolve/main/ltx-2.3-22b-distilled-lora-384-1.1.safetensors" \
+  -o "src/models/loras/ltxv/ltx2/ltx-2.3-22b-distilled-lora-384-1.1.safetensors"
+
+curl -L "https://huggingface.co/Lightricks/LTX-2.3/resolve/main/ltx-2.3-spatial-upscaler-x2-1.1.safetensors" \
+  -o "src/models/latent_upscale_models/ltx-2.3-spatial-upscaler-x2-1.1.safetensors"
 ```
+
+For the Gemma text encoder, install it through ComfyUI Manager or place the exported ComfyUI-compatible file at:
+
+- `src/models/text_encoders/comfy_gemma_3_12B_it.safetensors`
+
+## AzureML Model Layout
+
+To avoid bundling both model families into the same remote asset, publish them to separate datastore roots:
+
+- `azureml://datastores/workspaceblobstore/paths/codex/comfyui/models/wan/<version>/`
+- `azureml://datastores/workspaceblobstore/paths/codex/comfyui/models/ltx/<version>/`
+
+The AzureML helpers also support staging only the files referenced by the selected workflow when you omit `--models-path`.
 
 ## Notes
 
-- `src/models/` and `src/output/` are gitignored at the repo root.
-- If you already keep models somewhere else, wire them in through `src/extra_model_paths.yaml.example`.
-- `azureml/web_submit.py` uses `azureml/.current_version` and `azureml/.latest_env_version` as its default remote snapshot references.
+- `azureml/web_submit.py` reads `azureml/.current_version` and `azureml/.latest_env_version` by default.
+- `azureml/README.md` covers AzureML submission, remote layout, and portal usage.
+- `deploy/README.md` covers the ACI-hosted submit portal.

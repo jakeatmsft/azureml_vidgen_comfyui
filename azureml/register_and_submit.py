@@ -6,6 +6,8 @@ import argparse
 from datetime import datetime
 import json
 from pathlib import Path
+import shlex
+import tempfile
 from typing import Any
 
 from azure.ai.ml import Input, MLClient, Output, command
@@ -16,17 +18,22 @@ try:
     from .aml_project_layout import models_root as resolve_models_root
     from .aml_project_layout import project_root as resolve_project_root
     from . import defaults as aml_defaults
+    from .workflow_profiles import PROFILES, WorkflowProfile, get_profile
+    from .workflow_utils import load_workflow_payload, stage_models_package
 except ImportError:
     from credential import build_credential
     from aml_project_layout import models_root as resolve_models_root
     from aml_project_layout import project_root as resolve_project_root
     import defaults as aml_defaults
+    from workflow_profiles import PROFILES, WorkflowProfile, get_profile
+    from workflow_utils import load_workflow_payload, stage_models_package
 
 
 DEFAULT_SUBSCRIPTION_ID = aml_defaults.DEFAULT_SUBSCRIPTION_ID
 DEFAULT_RESOURCE_GROUP = aml_defaults.DEFAULT_RESOURCE_GROUP
 DEFAULT_WORKSPACE_NAME = aml_defaults.DEFAULT_WORKSPACE_NAME
 DEFAULT_COMPUTE = aml_defaults.DEFAULT_COMPUTE
+DEFAULT_PROFILE = aml_defaults.DEFAULT_PROFILE
 DEFAULT_ENVIRONMENT_NAME = aml_defaults.DEFAULT_ENVIRONMENT_NAME
 DEFAULT_MODELS_NAME = aml_defaults.DEFAULT_MODELS_NAME
 
@@ -40,14 +47,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--subscription-id", default=DEFAULT_SUBSCRIPTION_ID)
     parser.add_argument("--resource-group", default=DEFAULT_RESOURCE_GROUP)
     parser.add_argument("--workspace-name", default=DEFAULT_WORKSPACE_NAME)
+    parser.add_argument("--profile", default=DEFAULT_PROFILE, choices=sorted(PROFILES))
     parser.add_argument(
         "--compute",
         default=DEFAULT_COMPUTE,
         required=DEFAULT_COMPUTE is None,
         help=COMPUTE_HELP,
     )
-    parser.add_argument("--environment-name", default=DEFAULT_ENVIRONMENT_NAME)
-    parser.add_argument("--models-name", default=DEFAULT_MODELS_NAME)
+    parser.add_argument("--environment-name", default=None)
+    parser.add_argument("--models-name", default=None)
     parser.add_argument("--version", default=datetime.now().strftime("%Y%m%d%H%M%S"))
     parser.add_argument(
         "--code-path",
@@ -71,8 +79,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--workflow",
-        default="azureml/workflows/text_to_video_wan22_5b_api.json",
-        help="Repo-relative path to the API-format workflow JSON.",
+        default=None,
+        help="Repo-relative path to the workflow JSON. Supports API prompts and editor workflows.",
     )
     parser.add_argument(
         "--skip-data-upload",
@@ -95,32 +103,60 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--negative-prompt",
-        default=(
-            "low quality, worst quality, blurry, overexposed, washed out, jpeg artifacts, ugly, "
-            "deformed, disfigured, malformed, bad anatomy, extra fingers, fused fingers, bad hands, "
-            "bad face, missing limbs, extra limbs, distorted proportions, static, no motion, "
-            "cluttered background, too many people"
-        ),
+        default=None,
     )
     parser.add_argument("--seed", type=int, default=857413335685417)
-    parser.add_argument("--steps", type=int, default=30)
-    parser.add_argument("--cfg", type=float, default=5.0)
-    parser.add_argument("--sampler-name", default="uni_pc")
-    parser.add_argument("--scheduler", default="simple")
-    parser.add_argument("--denoise", type=float, default=1.0)
-    parser.add_argument("--width", type=int, default=1280)
-    parser.add_argument("--height", type=int, default=704)
-    parser.add_argument("--length", type=int, default=41)
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--fps", type=float, default=24.0)
-    parser.add_argument("--filename-prefix", default="ComfyUI")
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--cfg", type=float, default=None)
+    parser.add_argument("--sampler-name", default=None)
+    parser.add_argument("--scheduler", default=None)
+    parser.add_argument("--denoise", type=float, default=None)
+    parser.add_argument("--width", type=int, default=None)
+    parser.add_argument("--height", type=int, default=None)
+    parser.add_argument("--length", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--fps", type=float, default=None)
+    parser.add_argument("--filename-prefix", default=None)
     parser.add_argument("--input-image-url", default=None)
     parser.add_argument("--input-image-filename", default=None)
     args = parser.parse_args()
     args.compute = normalize_compute_name(args.compute)
     if not args.compute:
         parser.error(MISSING_COMPUTE_ERROR)
+    apply_profile_defaults(args)
     return args
+
+
+def apply_profile_defaults(args: argparse.Namespace) -> None:
+    profile = get_profile(args.profile)
+    args.environment_name = args.environment_name or profile.environment_name
+    args.models_name = args.models_name or profile.models_name
+    args.workflow = args.workflow or profile.workflow
+    args.negative_prompt = args.negative_prompt or profile.negative_prompt
+    args.steps = profile.steps if args.steps is None else args.steps
+    args.cfg = profile.cfg if args.cfg is None else args.cfg
+    args.sampler_name = profile.sampler_name if args.sampler_name is None else args.sampler_name
+    args.scheduler = profile.scheduler if args.scheduler is None else args.scheduler
+    args.denoise = profile.denoise if args.denoise is None else args.denoise
+    args.width = profile.width if args.width is None else args.width
+    args.height = profile.height if args.height is None else args.height
+    if args.length is None:
+        args.length = default_profile_length(profile)
+    args.batch_size = profile.batch_size if args.batch_size is None else args.batch_size
+    args.fps = profile.fps if args.fps is None else args.fps
+    args.filename_prefix = profile.filename_prefix if args.filename_prefix is None else args.filename_prefix
+
+
+def default_profile_length(profile: WorkflowProfile) -> int:
+    target_frames = max(1, round(profile.duration_seconds * profile.fps))
+    remainder = (target_frames - 1) % profile.frame_quantum
+    if remainder:
+        target_frames += profile.frame_quantum - remainder
+    return int(target_frames)
+
+
+def resolved_profile(args: argparse.Namespace) -> WorkflowProfile:
+    return get_profile(args.profile)
 
 
 def repo_root() -> Path:
@@ -137,18 +173,19 @@ def ml_client(args: argparse.Namespace) -> MLClient:
 
 
 def register_environment(client: MLClient, args: argparse.Namespace, root: Path) -> Environment:
+    profile = resolved_profile(args)
     if args.environment_image:
         env = Environment(
             name=args.environment_name,
             version=args.version,
-            description="ComfyUI Wan workflow environment built from a prebuilt container image.",
+            description=f"ComfyUI {profile.label} workflow environment built from a prebuilt container image.",
             image=args.environment_image,
         )
     else:
         env = Environment(
             name=args.environment_name,
             version=args.version,
-            description="ComfyUI Wan workflow environment built from the local repo.",
+            description=f"ComfyUI {profile.label} workflow environment built from the local repo.",
             build=BuildContext(
                 path=str(root / "azureml" / "context"),
                 dockerfile_path="Dockerfile",
@@ -158,26 +195,46 @@ def register_environment(client: MLClient, args: argparse.Namespace, root: Path)
 
 
 def register_models_data(client: MLClient, args: argparse.Namespace, root: Path) -> Data:
+    profile = resolved_profile(args)
     models_dir = resolve_models_root(root)
     if not models_dir.is_dir():
         raise FileNotFoundError(f"Could not find the local models directory at {models_dir}")
-    data = Data(
-        name=args.models_name,
-        version=args.version,
-        description="Local ComfyUI models directory for Wan workflows.",
-        path=str(models_dir),
-        type="uri_folder",
-    )
-    return client.data.create_or_update(data)
+
+    workflow_path = Path(args.workflow)
+    if not workflow_path.is_absolute():
+        workflow_path = root / workflow_path
+    workflow_payload = load_workflow_payload(workflow_path.resolve())
+
+    with tempfile.TemporaryDirectory(prefix=f"aml-models-{profile.key}-") as temp_dir:
+        staged_models_dir = Path(temp_dir) / "models"
+        stage_models_package(models_dir, staged_models_dir, workflow_payload)
+        data = Data(
+            name=args.models_name,
+            version=args.version,
+            description=f"Minimal ComfyUI model package for the {profile.label} workflow.",
+            path=str(staged_models_dir),
+            type="uri_folder",
+        )
+        return client.data.create_or_update(data)
 
 
-def build_job(args: argparse.Namespace, root: Path, *, environment_ref: str, models_ref: str):
+def build_job(
+    args: argparse.Namespace,
+    root: Path,
+    *,
+    environment_ref: str,
+    models_ref: str,
+    profile: WorkflowProfile,
+):
     command_prefix = ""
     if args.install_runtime_deps:
         command_prefix = (
             "python -m pip install --upgrade pip setuptools wheel && "
             "python -m pip install -r azureml/context/requirements-azureml-runtime.txt && "
         )
+    runner_script = "azureml/bootstrap_ltx_and_run.py" if profile.key == "ltx" else "azureml/run_workflow_job.py"
+    workflow_arg = shlex.quote(args.workflow)
+    runner_script_arg = shlex.quote(runner_script)
     inputs = {
         "models": Input(type="uri_folder", path=models_ref, mode="ro_mount"),
         "positive_prompt": args.positive_prompt,
@@ -202,8 +259,8 @@ def build_job(args: argparse.Namespace, root: Path, *, environment_ref: str, mod
 
     runner_command = (
         command_prefix
-        + "python azureml/run_workflow_job.py "
-        + f"--workflow {args.workflow} "
+        + f"python {runner_script_arg} "
+        + f"--workflow {workflow_arg} "
         + "--models-dir ${{inputs.models}} "
         + "--output-dir ${{outputs.generated}} "
         + "--positive-prompt \"${{inputs.positive_prompt}}\" "
@@ -223,6 +280,8 @@ def build_job(args: argparse.Namespace, root: Path, *, environment_ref: str, mod
         + "--startup-timeout 900 "
         + "--run-timeout 7200"
     )
+    if profile.enable_custom_nodes:
+        runner_command += " --enable-custom-nodes"
     if args.input_image_url is not None:
         runner_command += " --input-image-url \"${{inputs.input_image_url}}\""
     if args.input_image_filename is not None:
@@ -236,13 +295,13 @@ def build_job(args: argparse.Namespace, root: Path, *, environment_ref: str, mod
         },
         "environment": environment_ref,
         "compute": args.compute,
-        "experiment_name": "comfyui-wan",
-        "display_name": f"comfyui-wan22-video-{args.version}",
+        "experiment_name": profile.experiment_name,
+        "display_name": f"{profile.display_name_prefix}{args.version}",
     }
 
     if args.code_path:
         inputs["repo"] = Input(type="uri_folder", path=args.code_path, mode="ro_mount")
-        command_kwargs["command"] = f"cd ${{inputs.repo}} && {runner_command}"
+        command_kwargs["command"] = f"cd \"${{inputs.repo}}\" && {runner_command}"
     else:
         command_kwargs["code"] = str(root)
 
@@ -289,11 +348,19 @@ def resolve_models_ref(client: MLClient, args: argparse.Namespace, root: Path) -
 def create_job_submission(args: argparse.Namespace) -> tuple[MLClient, Any, dict[str, Any]]:
     root = repo_root()
     client = ml_client(args)
+    profile = resolved_profile(args)
     environment_ref, environment_info = resolve_environment_ref(client, args, root)
     models_ref, models_info = resolve_models_ref(client, args, root)
-    job = build_job(args, root, environment_ref=environment_ref, models_ref=models_ref)
+    job = build_job(
+        args,
+        root,
+        environment_ref=environment_ref,
+        models_ref=models_ref,
+        profile=profile,
+    )
     created_job = client.jobs.create_or_update(job)
     result = {
+        "profile": profile.key,
         "environment": environment_info,
         "models": models_info,
         "job": {

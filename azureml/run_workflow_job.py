@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
@@ -11,25 +12,33 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
 try:
     from .aml_project_layout import app_root as resolve_app_root
     from .aml_project_layout import project_root as resolve_project_root
+    from . import workflow_utils
 except ImportError:
     from aml_project_layout import app_root as resolve_app_root
     from aml_project_layout import project_root as resolve_project_root
+    import workflow_utils
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--workflow", required=True, help="Path to an API-format ComfyUI workflow JSON file.")
+    parser.add_argument(
+        "--workflow",
+        required=True,
+        help="Path to a ComfyUI workflow JSON file. Supports API prompts and editor workflows.",
+    )
     parser.add_argument("--models-dir", required=True, help="Mounted AzureML input that contains the local models/ tree.")
     parser.add_argument("--output-dir", required=True, help="AzureML output folder.")
     parser.add_argument("--port", type=int, default=8188)
     parser.add_argument("--startup-timeout", type=int, default=900)
     parser.add_argument("--run-timeout", type=int, default=7200)
+    parser.add_argument("--enable-custom-nodes", action="store_true")
     parser.add_argument("--positive-prompt", default=None)
     parser.add_argument("--negative-prompt", default=None)
     parser.add_argument("--seed", type=int, default=None)
@@ -221,8 +230,14 @@ def http_post_json(url: str, payload: dict) -> dict:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request) as response:
-        return json.loads(response.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(request) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"HTTP POST {url} failed with status {exc.code}: {exc.reason}\nResponse body:\n{body}"
+        ) from exc
 
 
 def build_startup_failure(
@@ -333,6 +348,7 @@ def main() -> int:
     comfy_output_dir = job_root / "output"
     comfy_input_dir = job_root / "input"
     comfy_user_dir = job_root / "user"
+    comfy_custom_nodes_dir = job_root / "custom_nodes"
     comfy_db_path = comfy_user_dir / "comfyui.db"
     comfy_log_path = output_dir / "comfyui_stdout.log"
     extra_model_paths = project_root / "azureml" / "extra_model_paths.yaml"
@@ -340,19 +356,18 @@ def main() -> int:
     comfy_output_dir.mkdir(parents=True, exist_ok=True)
     comfy_input_dir.mkdir(parents=True, exist_ok=True)
     comfy_user_dir.mkdir(parents=True, exist_ok=True)
+    comfy_custom_nodes_dir.mkdir(parents=True, exist_ok=True)
 
     if not workflow_path.is_file():
         raise FileNotFoundError(f"Workflow file not found: {workflow_path}")
     if not extra_model_paths.is_file():
         raise FileNotFoundError(f"Extra model paths config not found: {extra_model_paths}")
 
-    prompt = patch_prompt(read_json(workflow_path), args)
-    prepare_input_images(prompt, args, comfy_input_dir)
-    validate_required_models(prompt, models_dir)
-    write_json(output_dir / "final_prompt.json", prompt)
+    workflow_payload = workflow_utils.load_workflow_payload(workflow_path)
 
     env = os.environ.copy()
     env["COMFY_MODELS_DIR"] = str(models_dir)
+    env["COMFY_APP_DIR"] = str(source_root)
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
     env["DO_NOT_TRACK"] = "1"
 
@@ -381,10 +396,11 @@ def main() -> int:
         "--extra-model-paths-config",
         str(extra_model_paths),
         "--disable-api-nodes",
-        "--disable-all-custom-nodes",
         "--cache-none",
         "--log-stdout",
     ]
+    if not args.enable_custom_nodes:
+        command.append("--disable-all-custom-nodes")
 
     proc: subprocess.Popen[bytes] | None = None
     comfy_log_handle = None
@@ -399,6 +415,80 @@ def main() -> int:
         )
         base_url = f"http://127.0.0.1:{args.port}"
         wait_for_server(base_url, args.startup_timeout, proc=proc, log_path=comfy_log_path)
+        if workflow_utils.workflow_is_api_prompt(workflow_payload):
+            prompt = workflow_payload
+        elif workflow_utils.workflow_is_editor_graph(workflow_payload):
+            object_info = http_get_json(f"{base_url}/object_info")
+            debug_class_types = {
+                "LoadImage",
+                "ResizeImageMaskNode",
+                "LTXVPreprocess",
+                "LTXVImgToVideoConditionOnly",
+                "LTXVImgToVideoInplace",
+                "CreateVideo",
+                "SaveVideo",
+            }
+            workflow_editor_nodes = [
+                {
+                    "id": str(node.get("id")),
+                    "class_type": workflow_utils._editor_node_class_type(node),
+                }
+                for node in workflow_payload.get("nodes", [])
+                if workflow_utils._editor_node_class_type(node) in debug_class_types
+            ]
+            reachable_debug = sorted(
+                workflow_utils._collect_editor_reachable_node_ids(workflow_payload, object_info)
+            )
+            print(
+                "EDITOR_DEBUG object_info_present="
+                + json.dumps({name: (name in object_info) for name in sorted(debug_class_types)}, sort_keys=True)
+            )
+            print("EDITOR_DEBUG workflow_nodes=" + json.dumps(workflow_editor_nodes, sort_keys=True))
+            print("EDITOR_DEBUG reachable_ids=" + json.dumps(reachable_debug))
+
+            prompt = workflow_utils.convert_editor_workflow_to_prompt(
+                workflow_payload,
+                object_info,
+            )
+            prompt_class_counter = Counter(
+                str(node.get("class_type"))
+                for node in prompt.values()
+                if isinstance(node, dict) and node.get("class_type") in debug_class_types
+            )
+            print("EDITOR_DEBUG prompt_classes=" + json.dumps(prompt_class_counter, sort_keys=True))
+
+            if (
+                args.input_image_url is not None
+                and not any(
+                    isinstance(node, dict) and node.get("class_type") == "LoadImage"
+                    for node in prompt.values()
+                )
+                and any(
+                    node.get("class_type") == "LoadImage"
+                    for node in workflow_editor_nodes
+                )
+            ):
+                print("EDITOR_DEBUG reconverting_without_reachability=true")
+                prompt = workflow_utils.convert_editor_workflow_to_prompt(
+                    workflow_payload,
+                    object_info,
+                    reachable_only=False,
+                )
+                prompt_class_counter = Counter(
+                    str(node.get("class_type"))
+                    for node in prompt.values()
+                    if isinstance(node, dict) and node.get("class_type") in debug_class_types
+                )
+                print(
+                    "EDITOR_DEBUG prompt_classes_after_reconvert="
+                    + json.dumps(prompt_class_counter, sort_keys=True)
+                )
+        else:
+            raise ValueError(f"Unsupported workflow format in {workflow_path}")
+        prompt = workflow_utils.patch_prompt(prompt, args)
+        workflow_utils.prepare_input_images(prompt, args, comfy_input_dir)
+        workflow_utils.validate_required_models(prompt, models_dir)
+        write_json(output_dir / "final_prompt.json", prompt)
         submission = http_post_json(f"{base_url}/prompt", {"prompt": prompt})
         prompt_id = submission["prompt_id"]
         history = wait_for_history(base_url, prompt_id, args.run_timeout)

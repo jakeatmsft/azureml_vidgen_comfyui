@@ -1,6 +1,6 @@
 # Deploy `web_submit` To Azure Container Instances
 
-This folder packages the `azureml/web_submit.py` portal as a small container and deploys it to Azure Container Instances (ACI).
+This folder packages `azureml/web_submit.py` as a small container and deploys it to Azure Container Instances (ACI).
 
 ## Files
 
@@ -13,27 +13,20 @@ This folder packages the `azureml/web_submit.py` portal as a small container and
 
 ## Auth Model
 
-The portal now uses `DefaultAzureCredential`, so it can run:
+The portal uses `DefaultAzureCredential`, so it can run:
 
 - locally with `az login`
 - in ACI with a managed identity
 - with service-principal environment variables if needed
 
-For ACI, use a user-assigned managed identity and grant it the roles below.
-
-## Required Azure Roles
-
-On the managed identity used by the ACI container:
+For ACI, use a user-assigned managed identity and grant it:
 
 - `AcrPull` on the ACR that stores the image
-- `AzureML Data Scientist` or a higher role on the AzureML workspace
-- `Storage Blob Data Contributor` on the storage account or target container
+- `AzureML Data Scientist` or higher on the workspace
+- `Storage Blob Data Contributor` on the storage account or container
 - `Storage Blob Delegator` on the storage account
 
-Why the storage roles are both needed:
-
-- the portal uploads the input image and lists output blobs
-- the portal generates user-delegation SAS URLs for gallery playback
+The storage roles are required because the portal uploads input images, lists output blobs, and generates user-delegation SAS URLs for the gallery.
 
 ## Configure
 
@@ -43,35 +36,31 @@ Copy the example config and fill in real values:
 cp deploy/web_submit_aci.env.example deploy/web_submit_aci.env
 ```
 
-The most important values are:
+The most important portal settings are:
 
-- `ACR_NAME`
-- `ACI_RESOURCE_GROUP`
-- `ACI_CONTAINER_NAME`
-- `ACI_DNS_NAME_LABEL`
-- `ACI_MANAGED_IDENTITY_RESOURCE_ID`
-- `ACI_MANAGED_IDENTITY_CLIENT_ID`
-- `WEB_SUBMIT_SUBSCRIPTION_ID`
-- `WEB_SUBMIT_RESOURCE_GROUP`
-- `WEB_SUBMIT_WORKSPACE_NAME`
-- `WEB_SUBMIT_ENVIRONMENT_ID`
+- `WEB_SUBMIT_DEFAULT_PROFILE`
+- `WEB_SUBMIT_GALLERY_PROFILE`
 - `WEB_SUBMIT_CODE_VERSION`
-- `WEB_SUBMIT_MODELS_VERSION`
+- `WEB_SUBMIT_LTX_ENVIRONMENT_ID`
+- `WEB_SUBMIT_LTX_MODELS_VERSION`
+- `WEB_SUBMIT_WAN_ENVIRONMENT_ID`
+- `WEB_SUBMIT_WAN_MODELS_VERSION`
 
 If you already know the exact remote AML URIs, you can set:
 
 - `WEB_SUBMIT_CODE_PATH`
-- `WEB_SUBMIT_MODELS_PATH`
+- `WEB_SUBMIT_LTX_MODELS_PATH`
+- `WEB_SUBMIT_WAN_MODELS_PATH`
 
-Those override the version-derived paths.
+Those override the version-derived datastore paths.
+
+Generic knobs like `WEB_SUBMIT_DURATION_SECONDS`, `WEB_SUBMIT_WIDTH`, and `WEB_SUBMIT_STEPS` only apply to the selected `WEB_SUBMIT_DEFAULT_PROFILE`.
 
 ## Build And Push
 
 ```bash
 bash deploy/build_web_submit_image.sh deploy/web_submit_aci.env
 ```
-
-That runs `az acr build` and prints the pushed image reference.
 
 ## Deploy To ACI
 
@@ -83,15 +72,16 @@ The script creates a public container group and prints the resulting URL.
 
 ## Update Flow
 
-When you publish a new AML code snapshot or environment version:
+When you publish a new code snapshot or profile-specific AML asset:
 
-1. Update `WEB_SUBMIT_CODE_VERSION`, `WEB_SUBMIT_MODELS_VERSION`, and `WEB_SUBMIT_ENVIRONMENT_ID` in `deploy/web_submit_aci.env`.
-2. Re-run `bash deploy/deploy_web_submit_aci.sh deploy/web_submit_aci.env`.
+1. Update `WEB_SUBMIT_CODE_VERSION`.
+2. Update the LTX or WAN environment/model version variables that changed.
+3. Re-run `bash deploy/deploy_web_submit_aci.sh deploy/web_submit_aci.env`.
 
 You only need to rebuild the container image when the portal code itself changes.
 
 ## Notes
 
 - The container listens on `0.0.0.0:${PORT:-8080}`.
-- No Azure CLI is required inside the container.
-- The image only contains the AzureML portal code, not the full ComfyUI runtime.
+- The hosted portal exposes the WAN/LTX selector from the UI.
+- The image contains the portal only, not the full ComfyUI runtime.

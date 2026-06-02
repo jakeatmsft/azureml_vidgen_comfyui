@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import html
 import itertools
 import json
 import random
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import tempfile
 import time
@@ -26,46 +26,35 @@ from azure.storage.blob import BlobSasPermissions, BlobServiceClient, generate_b
 try:
     from .credential import build_credential
     from . import register_and_submit as aml_submit
+    from .workflow_profiles import PROFILES, WorkflowProfile, get_profile
 except ImportError:
     from credential import build_credential
     import register_and_submit as aml_submit
+    from workflow_profiles import PROFILES, WorkflowProfile, get_profile
 
 
-DEFAULT_NEGATIVE_PROMPT = (
-    "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，"
-    "最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，"
-    "画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，"
-    "杂乱的背景，三条腿，背景人很多，倒着走"
-)
-WAN_GALLERY_DISPLAY_PREFIX = "comfyui-wan22-video-"
-WAN_GALLERY_EXPERIMENT = "comfyui-wan"
-WAN_GALLERY_LIMIT = 12
-WAN_GALLERY_SCAN_LIMIT = 40
-WAN_GALLERY_PAYLOAD_CACHE_SECONDS = 60
-WAN_GALLERY_SOURCE_CACHE_SECONDS = 15 * 60
-WAN_VIDEO_SUFFIXES = (".mp4", ".webm", ".mov", ".mkv")
-WAN_POSTER_SUFFIXES = (".webp", ".png", ".jpg", ".jpeg")
+GALLERY_LIMIT = 12
+GALLERY_SCAN_LIMIT = 40
+GALLERY_PAYLOAD_CACHE_SECONDS = 60
+GALLERY_SOURCE_CACHE_SECONDS = 15 * 60
+VIDEO_SUFFIXES = (".mp4", ".webm", ".mov", ".mkv")
+POSTER_SUFFIXES = (".webp", ".png", ".jpg", ".jpeg")
 
 
 @dataclass(frozen=True)
-class AppSettings:
-    host: str
-    port: int
-    subscription_id: str
-    resource_group: str
-    workspace_name: str
-    compute: str
+class ProfileSettings:
+    key: str
+    label: str
+    description: str
+    workflow: str
     environment_name: str
     environment_id: str
     environment_version: str
-    code_path: str
-    code_version: str
+    models_name: str
     models_path: str
     models_version: str
-    workflow: str
-    storage_account: str
-    storage_container: str
-    upload_prefix: str
+    experiment_name: str
+    display_name_prefix: str
     width: int
     height: int
     fps: float
@@ -78,6 +67,27 @@ class AppSettings:
     filename_prefix: str
     duration_seconds: float
     negative_prompt: str
+    frame_quantum: int
+    supports_image: bool
+    requires_image: bool
+
+
+@dataclass(frozen=True)
+class AppSettings:
+    host: str
+    port: int
+    subscription_id: str
+    resource_group: str
+    workspace_name: str
+    compute: str
+    code_path: str
+    code_version: str
+    storage_account: str
+    storage_container: str
+    upload_prefix: str
+    default_profile: str
+    gallery_profile: str
+    profiles: dict[str, ProfileSettings]
     sas_ttl_hours: int
     max_upload_mb: int
 
@@ -95,10 +105,11 @@ def parse_args() -> argparse.Namespace:
         required=aml_submit.DEFAULT_COMPUTE is None,
         help=aml_submit.COMPUTE_HELP,
     )
-    parser.add_argument("--environment-name", default=aml_submit.DEFAULT_ENVIRONMENT_NAME)
+    parser.add_argument("--default-profile", default=getattr(aml_submit, "DEFAULT_PROFILE", "ltx"), choices=sorted(PROFILES))
+    parser.add_argument("--gallery-profile", default="ltx", choices=sorted(PROFILES))
     parser.add_argument("--environment-id", default=None)
     parser.add_argument("--environment-version", default=None)
-    parser.add_argument("--workflow", default="azureml/workflows/image_to_video_wan22_i2v_api.json")
+    parser.add_argument("--workflow", default=None)
     parser.add_argument("--code-path", default=None)
     parser.add_argument("--code-version", default=None)
     parser.add_argument("--models-path", default=None)
@@ -110,20 +121,26 @@ def parse_args() -> argparse.Namespace:
         default="azureml-blobstore-a2f597f4-1a31-4e25-9c39-aa7e2d3b6df0",
     )
     parser.add_argument("--upload-prefix", default=None)
-    parser.add_argument("--width", type=int, default=768)
-    parser.add_argument("--height", type=int, default=768)
-    parser.add_argument("--fps", type=float, default=16.0)
-    parser.add_argument("--steps", type=int, default=20)
-    parser.add_argument("--cfg", type=float, default=3.5)
-    parser.add_argument("--sampler-name", default="euler")
-    parser.add_argument("--scheduler", default="simple")
-    parser.add_argument("--denoise", type=float, default=1.0)
-    parser.add_argument("--batch-size", type=int, default=1)
-    parser.add_argument("--filename-prefix", default="ComfyUI")
-    parser.add_argument("--duration-seconds", type=float, default=5.0)
-    parser.add_argument("--negative-prompt", default=DEFAULT_NEGATIVE_PROMPT)
+    parser.add_argument("--width", type=int, default=None)
+    parser.add_argument("--height", type=int, default=None)
+    parser.add_argument("--fps", type=float, default=None)
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--cfg", type=float, default=None)
+    parser.add_argument("--sampler-name", default=None)
+    parser.add_argument("--scheduler", default=None)
+    parser.add_argument("--denoise", type=float, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--filename-prefix", default=None)
+    parser.add_argument("--duration-seconds", type=float, default=None)
+    parser.add_argument("--negative-prompt", default=None)
     parser.add_argument("--sas-ttl-hours", type=int, default=48)
     parser.add_argument("--max-upload-mb", type=int, default=64)
+    for profile_key in sorted(PROFILES):
+        parser.add_argument(f"--{profile_key}-environment-id", default=None)
+        parser.add_argument(f"--{profile_key}-environment-version", default=None)
+        parser.add_argument(f"--{profile_key}-models-path", default=None)
+        parser.add_argument(f"--{profile_key}-models-version", default=None)
+        parser.add_argument(f"--{profile_key}-workflow", default=None)
     args = parser.parse_args()
     args.compute = aml_submit.normalize_compute_name(args.compute)
     if not args.compute:
@@ -140,22 +157,111 @@ def read_version_file(path: Path, label: str) -> str:
     return value
 
 
+def _profile_override(args: argparse.Namespace, profile_key: str, suffix: str) -> object:
+    return getattr(args, f"{profile_key}_{suffix}")
+
+
+def _resolve_profile_settings(
+    args: argparse.Namespace,
+    *,
+    profile: WorkflowProfile,
+    code_version: str,
+    shared_models_version: str,
+    shared_environment_version: str,
+) -> ProfileSettings:
+    is_default_profile = profile.key == args.default_profile
+    workflow = (
+        _profile_override(args, profile.key, "workflow")
+        or (args.workflow if is_default_profile else None)
+        or profile.workflow
+    )
+    models_version = (
+        _profile_override(args, profile.key, "models_version")
+        or (args.models_version if is_default_profile else None)
+        or shared_models_version
+    )
+    models_path = (
+        _profile_override(args, profile.key, "models_path")
+        or (args.models_path if is_default_profile else None)
+        or f"azureml://datastores/workspaceblobstore/paths/{args.remote_root}/models/{profile.models_subdir}/{models_version}/"
+    )
+    environment_version = (
+        _profile_override(args, profile.key, "environment_version")
+        or (args.environment_version if is_default_profile else None)
+        or shared_environment_version
+    )
+    environment_id = (
+        _profile_override(args, profile.key, "environment_id")
+        or (args.environment_id if is_default_profile else None)
+        or f"azureml:{profile.environment_name}:{environment_version}"
+    )
+    return ProfileSettings(
+        key=profile.key,
+        label=profile.label,
+        description=profile.description,
+        workflow=workflow,
+        environment_name=profile.environment_name,
+        environment_id=environment_id,
+        environment_version=environment_version,
+        models_name=profile.models_name,
+        models_path=models_path,
+        models_version=models_version,
+        experiment_name=profile.experiment_name,
+        display_name_prefix=profile.display_name_prefix,
+        width=args.width if is_default_profile and args.width is not None else profile.width,
+        height=args.height if is_default_profile and args.height is not None else profile.height,
+        fps=args.fps if is_default_profile and args.fps is not None else profile.fps,
+        steps=args.steps if is_default_profile and args.steps is not None else profile.steps,
+        cfg=args.cfg if is_default_profile and args.cfg is not None else profile.cfg,
+        sampler_name=(
+            args.sampler_name if is_default_profile and args.sampler_name is not None else profile.sampler_name
+        ),
+        scheduler=args.scheduler if is_default_profile and args.scheduler is not None else profile.scheduler,
+        denoise=args.denoise if is_default_profile and args.denoise is not None else profile.denoise,
+        batch_size=args.batch_size if is_default_profile and args.batch_size is not None else profile.batch_size,
+        filename_prefix=(
+            args.filename_prefix
+            if is_default_profile and args.filename_prefix is not None
+            else profile.filename_prefix
+        ),
+        duration_seconds=(
+            args.duration_seconds
+            if is_default_profile and args.duration_seconds is not None
+            else profile.duration_seconds
+        ),
+        negative_prompt=(
+            args.negative_prompt
+            if is_default_profile and args.negative_prompt is not None
+            else profile.negative_prompt
+        ),
+        frame_quantum=profile.frame_quantum,
+        supports_image=profile.supports_image,
+        requires_image=profile.requires_image,
+    )
+
+
 def resolve_settings(args: argparse.Namespace) -> AppSettings:
     azureml_dir = Path(__file__).resolve().parent
     code_version = args.code_version or read_version_file(azureml_dir / ".current_version", "code version")
-    models_version = args.models_version or code_version
-    environment_version = args.environment_version or read_version_file(
+    shared_models_version = args.models_version or code_version
+    shared_environment_version = args.environment_version or read_version_file(
         azureml_dir / ".latest_env_version",
         "environment version",
     )
     code_path = args.code_path or (
         f"azureml://datastores/workspaceblobstore/paths/{args.remote_root}/code/{code_version}/"
     )
-    models_path = args.models_path or (
-        f"azureml://datastores/workspaceblobstore/paths/{args.remote_root}/models/{models_version}/"
-    )
-    environment_id = args.environment_id or f"azureml:{args.environment_name}:{environment_version}"
     upload_prefix = args.upload_prefix or f"{args.remote_root}/web-inputs"
+    profiles = {
+        profile_key: _resolve_profile_settings(
+            args,
+            profile=get_profile(profile_key),
+            code_version=code_version,
+            shared_models_version=shared_models_version,
+            shared_environment_version=shared_environment_version,
+        )
+        for profile_key in sorted(PROFILES)
+    }
     return AppSettings(
         host=args.host,
         port=args.port,
@@ -163,29 +269,14 @@ def resolve_settings(args: argparse.Namespace) -> AppSettings:
         resource_group=args.resource_group,
         workspace_name=args.workspace_name,
         compute=args.compute,
-        environment_name=args.environment_name,
-        environment_id=environment_id,
-        environment_version=environment_version,
         code_path=code_path,
         code_version=code_version,
-        models_path=models_path,
-        models_version=models_version,
-        workflow=args.workflow,
         storage_account=args.storage_account,
         storage_container=args.storage_container,
         upload_prefix=upload_prefix,
-        width=args.width,
-        height=args.height,
-        fps=args.fps,
-        steps=args.steps,
-        cfg=args.cfg,
-        sampler_name=args.sampler_name,
-        scheduler=args.scheduler,
-        denoise=args.denoise,
-        batch_size=args.batch_size,
-        filename_prefix=args.filename_prefix,
-        duration_seconds=args.duration_seconds,
-        negative_prompt=args.negative_prompt,
+        default_profile=args.default_profile,
+        gallery_profile=args.gallery_profile,
+        profiles=profiles,
         sas_ttl_hours=args.sas_ttl_hours,
         max_upload_mb=args.max_upload_mb,
     )
@@ -205,13 +296,13 @@ def sanitize_filename(name: str) -> str:
     return cleaned[:120]
 
 
-def seconds_to_wan_length(seconds: float, fps: float) -> int:
+def seconds_to_model_length(seconds: float, fps: float, frame_quantum: int) -> int:
     if seconds <= 0:
         raise ValueError("Duration must be greater than 0 seconds.")
     target_frames = max(1, round(seconds * fps))
-    remainder = (target_frames - 1) % 4
+    remainder = (target_frames - 1) % frame_quantum
     if remainder:
-        target_frames += 4 - remainder
+        target_frames += frame_quantum - remainder
     return int(target_frames)
 
 
@@ -255,46 +346,49 @@ def make_blob_name(settings: AppSettings, filename: str) -> str:
 
 def build_submission_args(
     settings: AppSettings,
+    profile: ProfileSettings,
     *,
     prompt: str,
     negative_prompt: str,
     duration_seconds: float,
-    image_url: str,
-    image_filename: str,
+    image_url: str | None,
+    image_filename: str | None,
 ) -> argparse.Namespace:
-    return argparse.Namespace(
+    submit_args = argparse.Namespace(
         subscription_id=settings.subscription_id,
         resource_group=settings.resource_group,
         workspace_name=settings.workspace_name,
         compute=settings.compute,
-        environment_name=settings.environment_name,
-        models_name=aml_submit.DEFAULT_MODELS_NAME,
+        profile=profile.key,
+        environment_name=profile.environment_name,
+        models_name=profile.models_name,
         version=utc_version(),
         code_path=settings.code_path,
-        models_path=settings.models_path,
-        environment_id=settings.environment_id,
+        models_path=profile.models_path,
+        environment_id=profile.environment_id,
         environment_image=None,
-        workflow=settings.workflow,
+        workflow=profile.workflow,
         skip_data_upload=False,
         stream=False,
         install_runtime_deps=False,
         positive_prompt=prompt,
         negative_prompt=negative_prompt,
         seed=random.SystemRandom().randrange(10**14, 10**15),
-        steps=settings.steps,
-        cfg=settings.cfg,
-        sampler_name=settings.sampler_name,
-        scheduler=settings.scheduler,
-        denoise=settings.denoise,
-        width=settings.width,
-        height=settings.height,
-        length=seconds_to_wan_length(duration_seconds, settings.fps),
-        batch_size=settings.batch_size,
-        fps=settings.fps,
-        filename_prefix=settings.filename_prefix,
+        steps=profile.steps,
+        cfg=profile.cfg,
+        sampler_name=profile.sampler_name,
+        scheduler=profile.scheduler,
+        denoise=profile.denoise,
+        width=profile.width,
+        height=profile.height,
+        length=seconds_to_model_length(duration_seconds, profile.fps, profile.frame_quantum),
+        batch_size=profile.batch_size,
+        fps=profile.fps,
+        filename_prefix=profile.filename_prefix,
         input_image_url=image_url,
         input_image_filename=image_filename,
     )
+    return submit_args
 
 
 def submit_job(submit_args: argparse.Namespace) -> dict[str, object]:
@@ -356,6 +450,29 @@ def gallery_output_prefix(job_name: str) -> str:
     return f"azureml/{job_name}/generated/"
 
 
+def gallery_experiment_name(job: object) -> str:
+    return str(getattr(job, "experiment_name", "") or "")
+
+
+def gallery_profile_for_job(job: object, settings: AppSettings) -> ProfileSettings | None:
+    experiment_name = gallery_experiment_name(job)
+    display_name = str(getattr(job, "display_name", "") or "")
+    for profile in settings.profiles.values():
+        if experiment_name == profile.experiment_name:
+            return profile
+    for profile in settings.profiles.values():
+        if display_name.startswith(profile.display_name_prefix):
+            return profile
+    return None
+
+
+def gallery_relative_output_path(job_name: str, blob_name: str) -> str:
+    prefix = gallery_output_prefix(job_name)
+    if blob_name.startswith(prefix):
+        return blob_name.removeprefix(prefix)
+    return blob_name
+
+
 def gallery_input_value(job: object, key: str) -> str | None:
     raw_inputs = getattr(job, "_job_inputs", None) or {}
     value = raw_inputs.get(key)
@@ -378,13 +495,66 @@ def gallery_studio_url(job: object) -> str | None:
     return None
 
 
-def pick_blob_by_suffix(blobs: list[object], suffixes: tuple[str, ...]) -> object | None:
-    lower_pairs = [(blob, str(getattr(blob, "name", "")).lower()) for blob in blobs]
-    for suffix in suffixes:
-        for blob, name in lower_pairs:
-            if name.endswith(suffix):
-                return blob
-    return None
+def gallery_output_layout(job_name: str, blob_name: str) -> str:
+    relative = gallery_relative_output_path(job_name, blob_name).lower()
+    if relative.startswith("video/"):
+        return "LTX nested output"
+    if "/" not in relative:
+        return "Flat generated output"
+    return "Nested generated output"
+
+
+def pick_gallery_video_blob(blobs: list[object], job_name: str) -> object | None:
+    candidates = [
+        blob
+        for blob in blobs
+        if str(getattr(blob, "name", "")).lower().endswith(VIDEO_SUFFIXES)
+    ]
+    if not candidates:
+        return None
+
+    def sort_key(blob: object) -> tuple[int, int, int, str]:
+        relative = gallery_relative_output_path(job_name, str(getattr(blob, "name", ""))).lower()
+        path = PurePosixPath(relative)
+        if relative.startswith("video/"):
+            layout_rank = 0
+        elif "/" not in relative:
+            layout_rank = 1
+        else:
+            layout_rank = 2
+        preview_rank = 1 if "preview" in path.name else 0
+        return (layout_rank, preview_rank, len(path.parts), relative)
+
+    return min(candidates, key=sort_key)
+
+
+def pick_gallery_poster_blob(blobs: list[object], job_name: str, video_blob: object | None) -> object | None:
+    candidates = [
+        blob
+        for blob in blobs
+        if str(getattr(blob, "name", "")).lower().endswith(POSTER_SUFFIXES)
+    ]
+    if not candidates:
+        return None
+
+    video_parent = None
+    if video_blob is not None:
+        video_relative = gallery_relative_output_path(job_name, str(getattr(video_blob, "name", ""))).lower()
+        video_parent = PurePosixPath(video_relative).parent
+
+    def sort_key(blob: object) -> tuple[int, int, int, str]:
+        relative = gallery_relative_output_path(job_name, str(getattr(blob, "name", ""))).lower()
+        path = PurePosixPath(relative)
+        if relative.startswith("video/"):
+            layout_rank = 0
+        elif "/" not in relative:
+            layout_rank = 1
+        else:
+            layout_rank = 2
+        same_parent_rank = 0 if video_parent is not None and path.parent == video_parent else 1
+        return (same_parent_rank, layout_rank, len(path.parts), relative)
+
+    return min(candidates, key=sort_key)
 
 
 def blob_name_from_url(url: str | None, container_name: str) -> str | None:
@@ -431,24 +601,24 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
     items: list[dict[str, object]] = []
     scanned_jobs = 0
 
-    for job in itertools.islice(client.jobs.list(max_results=WAN_GALLERY_SCAN_LIMIT), WAN_GALLERY_SCAN_LIMIT):
+    for job in itertools.islice(client.jobs.list(max_results=GALLERY_SCAN_LIMIT), GALLERY_SCAN_LIMIT):
         scanned_jobs += 1
+        experiment_name = gallery_experiment_name(job)
+        if not experiment_name.startswith("comfyui-"):
+            continue
         display_name = str(getattr(job, "display_name", "") or "")
-        if not display_name.startswith(WAN_GALLERY_DISPLAY_PREFIX):
-            continue
-        if str(getattr(job, "experiment_name", "") or "") != WAN_GALLERY_EXPERIMENT:
-            continue
         if str(getattr(job, "status", "") or "") != "Completed":
             continue
 
+        profile = gallery_profile_for_job(job, settings)
         blobs = sorted(
             container_client.list_blobs(name_starts_with=gallery_output_prefix(job.name)),
             key=lambda blob: str(getattr(blob, "name", "")),
         )
-        video_blob = pick_blob_by_suffix(blobs, WAN_VIDEO_SUFFIXES)
+        video_blob = pick_gallery_video_blob(blobs, job.name)
         if video_blob is None:
             continue
-        poster_blob = pick_blob_by_suffix(blobs, WAN_POSTER_SUFFIXES)
+        poster_blob = pick_gallery_poster_blob(blobs, job.name, video_blob)
 
         input_image_url = gallery_input_value(job, "input_image_url")
         input_image_blob_name = blob_name_from_url(input_image_url, settings.storage_container)
@@ -465,12 +635,20 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
         item = {
             "job_name": job.name,
             "display_name": display_name,
+            "experiment_name": experiment_name,
+            "profile_key": profile.key if profile is not None else None,
+            "profile_label": (
+                profile.label
+                if profile is not None
+                else (experiment_name.removeprefix("comfyui-").upper() or "ComfyUI")
+            ),
             "prompt": gallery_input_value(job, "positive_prompt") or "",
             "created_at": isoformat_or_none(created_at),
             "created_by": getattr(getattr(job, "creation_context", None), "created_by", None),
             "studio_url": gallery_studio_url(job),
             "video_blob_name": video_blob_name,
             "video_filename": Path(video_blob_name).name,
+            "output_layout": gallery_output_layout(job.name, video_blob_name),
             "video_size_mb": round(video_size / (1024 * 1024), 2) if isinstance(video_size, int | float) else None,
             "poster_blob_name": str(getattr(poster_blob, "name", "")) if poster_blob is not None else None,
             "input_image_blob_name": input_image_blob_name,
@@ -483,7 +661,7 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
             "duration_seconds": duration_seconds,
         }
         items.append(item)
-        if len(items) >= WAN_GALLERY_LIMIT:
+        if len(items) >= GALLERY_LIMIT:
             break
 
     return {
@@ -739,10 +917,10 @@ def shared_style_block(extra_css: str = "") -> str:
       font-size: 14px;
       color: var(--muted);
     }
-    textarea, input, button {
+    textarea, input, select, button {
       font: inherit;
     }
-    textarea, input[type="number"], input[type="file"] {
+    textarea, input[type="number"], input[type="file"], select {
       width: 100%;
       border: 1px solid rgba(148, 167, 184, 0.22);
       background: var(--panel-2);
@@ -913,7 +1091,7 @@ def page_nav(active: str) -> str:
     videos_class = "nav-link active" if active == "videos" else "nav-link"
     return (
         '<header class="topbar">'
-        '<a class="brand" href="/">Wan 2.2 Console</a>'
+        '<a class="brand" href="/">Video Model Console</a>'
         '<nav class="nav-links">'
         f'<a class="{submit_class}" href="/">Submit</a>'
         f'<a class="{videos_class}" href="/videos">Video Library</a>'
@@ -1059,38 +1237,83 @@ def gallery_extra_css() -> str:
 """
 
 
-def page_html(settings: AppSettings) -> str:
-    workflow = html.escape(settings.workflow)
-    compute = html.escape(settings.compute)
-    environment = html.escape(settings.environment_id)
-    defaults = html.escape(
-        f"{settings.width}x{settings.height} | {settings.fps:g} fps | {settings.duration_seconds:g}s default"
+def profile_defaults_text(profile: ProfileSettings) -> str:
+    return (
+        f"{profile.width}x{profile.height} | "
+        f"{profile.fps:g} fps | "
+        f"{profile.duration_seconds:g}s default"
     )
-    negative_prompt = html.escape(settings.negative_prompt)
+
+
+def profile_mode_text(profile: ProfileSettings) -> str:
+    if profile.requires_image:
+        return "Image-to-video only"
+    if profile.supports_image:
+        return "Text-to-video or image-to-video"
+    return "Text-to-video"
+
+
+def profile_image_help_text(profile: ProfileSettings) -> str:
+    if profile.requires_image:
+        return f"{profile.label} requires a reference image for every job."
+    if profile.supports_image:
+        return f"{profile.label} can run without an image, or use one for image-to-video."
+    return f"{profile.label} ignores reference images."
+
+
+def profiles_json(settings: AppSettings) -> str:
+    payload = {key: asdict(profile) for key, profile in settings.profiles.items()}
+    return json.dumps(payload, sort_keys=True).replace("</", "<\\/")
+
+
+def page_html(settings: AppSettings) -> str:
+    default_profile = settings.profiles[settings.default_profile]
+    workflow = html.escape(default_profile.workflow)
+    compute = html.escape(settings.compute)
+    environment = html.escape(default_profile.environment_id)
+    defaults = html.escape(profile_defaults_text(default_profile))
+    mode_text = html.escape(profile_mode_text(default_profile))
+    image_help = html.escape(profile_image_help_text(default_profile))
+    negative_prompt = html.escape(default_profile.negative_prompt)
     code_version = html.escape(settings.code_version)
-    models_version = html.escape(settings.models_version)
+    models_version = html.escape(default_profile.models_version)
+    profile_description = html.escape(default_profile.description)
+    profile_options = "".join(
+        f'<option value="{html.escape(key)}"{" selected" if key == settings.default_profile else ""}>'
+        f"{html.escape(settings.profiles[key].label)}</option>"
+        for key in [settings.default_profile, *[key for key in sorted(settings.profiles) if key != settings.default_profile]]
+    )
+    image_label = "Reference image (required)" if default_profile.requires_image else "Reference image (optional)"
+    submit_hint = (
+        "The server uploads your reference image to workspace blob storage and returns an AML Studio link as soon as the job is created."
+        if default_profile.requires_image
+        else "If you attach a reference image, the server uploads it to workspace blob storage before creating the AML job."
+    )
     return f"""<!doctype html>
 <html lang="en">
-{page_head("AzureML Wan Submit")}
+{page_head("AzureML Video Submit")}
 <body>
   <main class="shell">
     {page_nav("submit")}
     <section class="hero">
       <div class="hero-header">
         <div class="eyebrow">AzureML Submit Console</div>
-        <h1>Ship Wan I2V jobs from a local upload.</h1>
+        <h1>Route video jobs through Wan 2.2 or LTX 2.3.</h1>
         <p class="subtitle">
-          Upload a reference image, describe the shot, and submit the existing Wan 2.2 image-to-video workflow to AzureML.
-          This app stays local by default and relies on your current <code>az login</code> session.
+          Switch between the WAN and LTX pipelines, submit text or image-driven runs when the selected model supports them,
+          and hand the workflow off to AzureML using your current <code>az login</code> session.
         </p>
+        <p id="profile-description" class="hint">{profile_description}</p>
       </div>
       <div class="meta">
-        <div class="chip"><span>Workflow</span><code>{workflow}</code></div>
-        <div class="chip"><span>Profile</span>{defaults}</div>
+        <div class="chip"><span>Selected Model</span><strong id="selected-model">{html.escape(default_profile.label)}</strong></div>
+        <div class="chip"><span>Workflow</span><code id="workflow-chip-value">{workflow}</code></div>
+        <div class="chip"><span>Profile Defaults</span><span id="defaults-chip-value">{defaults}</span></div>
+        <div class="chip"><span>Run Mode</span><span id="mode-chip-value">{mode_text}</span></div>
         <div class="chip"><span>Compute</span>{compute}</div>
-        <div class="chip"><span>Environment</span><code>{environment}</code></div>
+        <div class="chip"><span>Environment</span><code id="environment-chip-value">{environment}</code></div>
         <div class="chip"><span>Code Snapshot</span><code>{code_version}</code></div>
-        <div class="chip"><span>Models Snapshot</span><code>{models_version}</code></div>
+        <div class="chip"><span>Models Snapshot</span><code id="models-chip-value">{models_version}</code></div>
       </div>
     </section>
 
@@ -1098,37 +1321,49 @@ def page_html(settings: AppSettings) -> str:
       <section class="panel">
         <form id="submit-form">
           <label>
+            Model
+            <select id="profile-select" name="profile">
+              {profile_options}
+            </select>
+          </label>
+
+          <label>
             Prompt
             <textarea name="prompt" required placeholder="drone video of robot factory with human and robots assembling machines in lockstep cooperating"></textarea>
           </label>
 
           <label>
-            Reference image
-            <input type="file" name="image" accept="image/*" required>
+            <span id="image-label">{html.escape(image_label)}</span>
+            <input id="image-input" type="file" name="image" accept="image/*"{' required' if default_profile.requires_image else ''}>
+            <div id="image-note" class="hint">{image_help}</div>
           </label>
 
           <div class="row">
             <label>
               Duration in seconds
-              <input type="number" name="duration_seconds" min="0.5" max="30" step="0.25" value="{settings.duration_seconds:g}" required>
+              <input id="duration-input" type="number" name="duration_seconds" min="0.5" max="30" step="0.25" value="{default_profile.duration_seconds:g}" required>
             </label>
             <label>
               FPS
-              <input type="number" name="fps" value="{settings.fps:g}" disabled>
+              <input id="fps-input" type="number" name="fps" value="{default_profile.fps:g}" disabled>
             </label>
           </div>
 
           <details>
-            <summary>Negative Prompt</summary>
+            <summary>Negative Prompt Override</summary>
             <label>
               Optional override
-              <textarea name="negative_prompt" placeholder="Leave blank to use the default negative prompt">{negative_prompt}</textarea>
+              <textarea name="negative_prompt" placeholder="Leave blank to use the selected profile default"></textarea>
             </label>
+            <div class="hint">
+              Default for <span id="negative-profile-label">{html.escape(default_profile.label)}</span>:
+              <span id="negative-default">{negative_prompt}</span>
+            </div>
           </details>
 
           <div class="actions">
             <button id="submit-button" type="submit">Submit AzureML Job</button>
-            <div class="hint">The server uploads your image to workspace blob storage and returns an AML Studio link as soon as the job is created.</div>
+            <div id="submit-hint" class="hint">{html.escape(submit_hint)}</div>
           </div>
         </form>
       </section>
@@ -1138,26 +1373,46 @@ def page_html(settings: AppSettings) -> str:
           <div class="eyebrow">Run Status</div>
           <div id="job-status" class="status-pill hidden">Idle</div>
         </div>
-        <div id="status-note" class="status-note">No submission yet.</div>
+        <div id="status-note" class="status-note">No submission yet. Selected model: {html.escape(default_profile.label)}.</div>
         <div id="job-meta" class="job-meta hidden">
+          <div><strong>Profile</strong><br><span id="job-profile">{html.escape(default_profile.label)}</span></div>
           <div><strong>Job</strong><br><code id="job-name"></code></div>
           <div><strong>Display name</strong><br><span id="job-display-name"></span></div>
           <div><strong>Studio</strong><br><a id="job-url" href="#" target="_blank" rel="noreferrer">Open in AzureML Studio</a></div>
           <div><strong>Frames</strong><br><span id="job-length"></span></div>
-          <div><strong>Uploaded image</strong><br><span id="image-summary"></span></div>
+          <div><strong>Reference image</strong><br><span id="image-summary">No reference image uploaded.</span></div>
         </div>
         <div id="error-box" class="error hidden"></div>
       </section>
     </section>
   </main>
 
+  <script id="profile-data" type="application/json">{profiles_json(settings)}</script>
   <script>
+    const profiles = JSON.parse(document.getElementById("profile-data").textContent);
     const form = document.getElementById("submit-form");
     const button = document.getElementById("submit-button");
+    const profileSelect = document.getElementById("profile-select");
+    const profileDescription = document.getElementById("profile-description");
+    const selectedModel = document.getElementById("selected-model");
+    const workflowChipValue = document.getElementById("workflow-chip-value");
+    const defaultsChipValue = document.getElementById("defaults-chip-value");
+    const modeChipValue = document.getElementById("mode-chip-value");
+    const environmentChipValue = document.getElementById("environment-chip-value");
+    const modelsChipValue = document.getElementById("models-chip-value");
+    const imageLabel = document.getElementById("image-label");
+    const imageInput = document.getElementById("image-input");
+    const imageNote = document.getElementById("image-note");
+    const durationInput = document.getElementById("duration-input");
+    const fpsInput = document.getElementById("fps-input");
+    const negativeProfileLabel = document.getElementById("negative-profile-label");
+    const negativeDefault = document.getElementById("negative-default");
+    const submitHint = document.getElementById("submit-hint");
     const statusPill = document.getElementById("job-status");
     const statusNote = document.getElementById("status-note");
     const jobMeta = document.getElementById("job-meta");
     const errorBox = document.getElementById("error-box");
+    const jobProfile = document.getElementById("job-profile");
     const jobName = document.getElementById("job-name");
     const jobDisplayName = document.getElementById("job-display-name");
     const jobUrl = document.getElementById("job-url");
@@ -1187,6 +1442,71 @@ def page_html(settings: AppSettings) -> str:
       errorBox.classList.add("hidden");
     }}
 
+    function formatNumber(value) {{
+      return Number(value).toString();
+    }}
+
+    function defaultsText(profile) {{
+      return `${{profile.width}}x${{profile.height}} | ${{formatNumber(profile.fps)}} fps | ${{formatNumber(profile.duration_seconds)}}s default`;
+    }}
+
+    function modeText(profile) {{
+      if (profile.requires_image) {{
+        return "Image-to-video only";
+      }}
+      if (profile.supports_image) {{
+        return "Text-to-video or image-to-video";
+      }}
+      return "Text-to-video";
+    }}
+
+    function imageHelpText(profile) {{
+      if (profile.requires_image) {{
+        return `${{profile.label}} requires a reference image for every job.`;
+      }}
+      if (profile.supports_image) {{
+        return `${{profile.label}} can run without an image, or use one for image-to-video.`;
+      }}
+      return `${{profile.label}} ignores reference images.`;
+    }}
+
+    function submitHintText(profile) {{
+      if (profile.requires_image) {{
+        return "The server uploads your reference image to workspace blob storage and returns an AML Studio link as soon as the job is created.";
+      }}
+      return "If you attach a reference image, the server uploads it to workspace blob storage before creating the AML job.";
+    }}
+
+    function syncProfileUI(resetDuration = true) {{
+      const profile = profiles[profileSelect.value];
+      if (!profile) {{
+        return;
+      }}
+
+      selectedModel.textContent = profile.label;
+      profileDescription.textContent = profile.description;
+      workflowChipValue.textContent = profile.workflow;
+      defaultsChipValue.textContent = defaultsText(profile);
+      modeChipValue.textContent = modeText(profile);
+      environmentChipValue.textContent = profile.environment_id;
+      modelsChipValue.textContent = profile.models_version;
+      imageLabel.textContent = profile.requires_image ? "Reference image (required)" : "Reference image (optional)";
+      imageNote.textContent = imageHelpText(profile);
+      imageInput.required = Boolean(profile.requires_image);
+      if (resetDuration) {{
+        durationInput.value = formatNumber(profile.duration_seconds);
+      }}
+      fpsInput.value = formatNumber(profile.fps);
+      negativeProfileLabel.textContent = profile.label;
+      negativeDefault.textContent = profile.negative_prompt;
+      submitHint.textContent = submitHintText(profile);
+
+      if (jobMeta.classList.contains("hidden")) {{
+        jobProfile.textContent = profile.label;
+        statusNote.textContent = `No submission yet. Selected model: ${{profile.label}}.`;
+      }}
+    }}
+
     async function refreshJob(jobId) {{
       const response = await fetch(`/api/jobs/${{encodeURIComponent(jobId)}}`);
       const payload = await response.json();
@@ -1207,7 +1527,11 @@ def page_html(settings: AppSettings) -> str:
       event.preventDefault();
       clearError();
       button.disabled = true;
-      statusNote.textContent = "Uploading the image and creating the AzureML job.";
+      const selectedProfile = profiles[profileSelect.value];
+      const hasImage = imageInput.files && imageInput.files.length > 0;
+      statusNote.textContent = hasImage
+        ? `Uploading the reference image and creating the ${{selectedProfile.label}} AzureML job.`
+        : `Creating the ${{selectedProfile.label}} AzureML job.`;
       setStatus("Submitting");
 
       if (pollTimer) {{
@@ -1226,13 +1550,16 @@ def page_html(settings: AppSettings) -> str:
         }}
 
         jobMeta.classList.remove("hidden");
+        jobProfile.textContent = payload.profile.label;
         jobName.textContent = payload.job.name;
         jobDisplayName.textContent = payload.job.display_name;
         jobUrl.href = payload.job.studio_url;
         jobLength.textContent = `${{payload.length}} frames at ${{payload.fps}} fps`;
-        imageSummary.textContent = `${{payload.image.filename}} | ${{payload.image.format}} | ${{payload.image.width}}x${{payload.image.height}}`;
+        imageSummary.textContent = payload.image
+          ? `${{payload.image.filename}} | ${{payload.image.format}} | ${{payload.image.width}}x${{payload.image.height}}`
+          : "No reference image uploaded.";
         setStatus(payload.job.status);
-        statusNote.textContent = "Job created successfully. Polling AzureML for updates.";
+        statusNote.textContent = `${{payload.profile.label}} job created successfully. Polling AzureML for updates.`;
 
         pollTimer = window.setInterval(() => {{
           refreshJob(payload.job.name).catch((error) => {{
@@ -1249,6 +1576,9 @@ def page_html(settings: AppSettings) -> str:
         button.disabled = false;
       }}
     }});
+
+    profileSelect.addEventListener("change", () => syncProfileUI(true));
+    syncProfileUI(false);
   </script>
 </body>
 </html>
@@ -1256,30 +1586,32 @@ def page_html(settings: AppSettings) -> str:
 
 
 def videos_page_html(settings: AppSettings) -> str:
-    environment = html.escape(settings.environment_id)
+    configured_models = ", ".join(profile.label for profile in settings.profiles.values())
+    models_label = html.escape(configured_models)
     signed_ttl = html.escape(f"{settings.sas_ttl_hours}h signed asset links")
     output_root = html.escape("workspaceblobstore/azureml/<job>/generated")
     return f"""<!doctype html>
 <html lang="en">
-{page_head("Wan 2.2 Video Library", extra_css=gallery_extra_css())}
+{page_head("ComfyUI Video Library", extra_css=gallery_extra_css())}
 <body>
   <main class="shell">
     {page_nav("videos")}
     <section class="hero">
       <div class="hero-header">
-        <div class="eyebrow">Comfy Wan22 Library</div>
-        <h1>Browse completed Wan 2.2 video runs.</h1>
+        <div class="eyebrow">ComfyUI Library</div>
+        <h1>Browse completed ComfyUI video runs.</h1>
         <p class="subtitle">
-          This page pulls recent <code>{WAN_GALLERY_DISPLAY_PREFIX}*</code> jobs from the <code>{WAN_GALLERY_EXPERIMENT}</code>
-          experiment and streams their generated videos directly from workspace blob storage.
+          This page pulls recent completed jobs from every <code>comfyui-*</code> experiment and streams their generated
+          videos directly from workspace blob storage. WAN runs usually write video files directly under
+          <code>generated/</code>, while LTX writes them under <code>generated/video/</code>; the gallery resolves both layouts.
         </p>
       </div>
       <div class="meta">
-        <div class="chip"><span>Experiment</span><code>{WAN_GALLERY_EXPERIMENT}</code></div>
-        <div class="chip"><span>Run Prefix</span><code>{WAN_GALLERY_DISPLAY_PREFIX}*</code></div>
+        <div class="chip"><span>Experiments</span><code>comfyui-*</code></div>
+        <div class="chip"><span>Models</span><span>{models_label}</span></div>
         <div class="chip"><span>Output Root</span><code>{output_root}</code></div>
+        <div class="chip"><span>Layouts</span><span>WAN: <code>generated/*</code> | LTX: <code>generated/video/*</code></span></div>
         <div class="chip"><span>Asset Access</span>{signed_ttl}</div>
-        <div class="chip"><span>Environment</span><code>{environment}</code></div>
         <div class="chip"><span>Scope</span>Recent completed AzureML jobs only</div>
       </div>
     </section>
@@ -1288,13 +1620,13 @@ def videos_page_html(settings: AppSettings) -> str:
       <div class="toolbar">
         <div class="toolbar-copy">
           <h2>Recent Outputs</h2>
-          <p>Each card includes the generated video, the original prompt, a fresh signed link to the blob asset, and a shortcut back to AzureML Studio.</p>
+          <p>Each card includes the generated video, its experiment/model label, the original prompt, a fresh signed link to the blob asset, and a shortcut back to AzureML Studio.</p>
         </div>
         <button id="refresh-button" class="secondary" type="button">Refresh Library</button>
       </div>
       <div id="gallery-status" class="status-note">Loading recent videos from AzureML.</div>
       <div id="gallery-error" class="error hidden"></div>
-      <div id="gallery-empty" class="empty-state hidden">No completed comfy-wan22 videos were found in the recent AML job history.</div>
+      <div id="gallery-empty" class="empty-state hidden">No completed ComfyUI videos were found in the recent AML job history.</div>
       <div id="gallery-grid" class="gallery-grid"></div>
     </section>
   </main>
@@ -1400,6 +1732,15 @@ def videos_page_html(settings: AppSettings) -> str:
       const meta = document.createElement("div");
       meta.className = "mini-meta";
       meta.appendChild(createChip(item.job_name));
+      if (item.profile_label) {{
+        meta.appendChild(createChip(item.profile_label));
+      }}
+      if (item.experiment_name) {{
+        meta.appendChild(createChip(item.experiment_name));
+      }}
+      if (item.output_layout) {{
+        meta.appendChild(createChip(item.output_layout));
+      }}
       if (item.width && item.height) {{
         meta.appendChild(createChip(`${{item.width}}x${{item.height}}`));
       }}
@@ -1448,13 +1789,13 @@ def videos_page_html(settings: AppSettings) -> str:
         galleryGrid.replaceChildren();
         if (!payload.items.length) {{
           galleryEmpty.classList.remove("hidden");
-          galleryStatus.textContent = `Scanned ${{payload.scanned_jobs}} recent AML jobs and found no completed video outputs.`;
+          galleryStatus.textContent = `Scanned ${{payload.scanned_jobs}} recent AML jobs across comfyui-* experiments and found no completed video outputs.`;
           return;
         }}
 
         const cards = payload.items.map((item) => createCard(item));
         galleryGrid.replaceChildren(...cards);
-        galleryStatus.textContent = `Showing ${{payload.count}} completed runs from the latest ${{payload.scanned_jobs}} AML jobs. Refreshed ${{formatTimestamp(payload.generated_at)}}.`;
+        galleryStatus.textContent = `Showing ${{payload.count}} completed runs from the latest ${{payload.scanned_jobs}} AML jobs across comfyui-* experiments. Refreshed ${{formatTimestamp(payload.generated_at)}}.`;
       }} catch (error) {{
         galleryGrid.replaceChildren();
         galleryStatus.textContent = "The video library could not be loaded.";
@@ -1490,48 +1831,71 @@ async def handle_submit(request: web.Request) -> web.Response:
     if not prompt:
         return web.json_response({"error": "Prompt is required."}, status=400)
 
-    upload = form.get("image")
-    if not isinstance(upload, web.FileField):
-        return web.json_response({"error": "Reference image is required."}, status=400)
+    profile_key = str(form.get("profile", settings.default_profile)).strip() or settings.default_profile
+    profile = settings.profiles.get(profile_key)
+    if profile is None:
+        return web.json_response({"error": f"Unknown profile: {profile_key}"}, status=400)
 
-    negative_prompt = str(form.get("negative_prompt", "")).strip() or settings.negative_prompt
+    upload = form.get("image")
+    has_upload = isinstance(upload, web.FileField) and bool(upload.filename)
+    if profile.requires_image and not has_upload:
+        return web.json_response({"error": "Reference image is required for the selected profile."}, status=400)
+
+    negative_prompt = str(form.get("negative_prompt", "")).strip() or profile.negative_prompt
     try:
-        duration_seconds = float(str(form.get("duration_seconds", settings.duration_seconds)).strip())
+        duration_seconds = float(str(form.get("duration_seconds", profile.duration_seconds)).strip())
     except ValueError:
         return web.json_response({"error": "Duration must be a number."}, status=400)
+    if duration_seconds <= 0:
+        return web.json_response({"error": "Duration must be greater than 0 seconds."}, status=400)
 
-    safe_name = sanitize_filename(upload.filename or "upload.png")
+    image_info: dict[str, int | str] | None = None
+    blob_name: str | None = None
+    image_url: str | None = None
+    safe_name: str | None = None
 
     try:
-        with tempfile.TemporaryDirectory(prefix="wan-web-upload-") as temp_dir:
-            local_path = Path(temp_dir) / safe_name
-            with local_path.open("wb") as output:
-                shutil.copyfileobj(upload.file, output)
+        if has_upload and isinstance(upload, web.FileField):
+            safe_name = sanitize_filename(upload.filename or "upload.png")
+            with tempfile.TemporaryDirectory(prefix=f"{profile.key}-web-upload-") as temp_dir:
+                local_path = Path(temp_dir) / safe_name
+                with local_path.open("wb") as output:
+                    shutil.copyfileobj(upload.file, output)
 
-            image_info = await asyncio.to_thread(validate_image, local_path)
-            blob_name = make_blob_name(settings, safe_name)
-            image_url = await asyncio.to_thread(upload_blob, local_path, blob_name, settings)
-            submit_args = build_submission_args(
-                settings,
-                prompt=prompt,
-                negative_prompt=negative_prompt,
-                duration_seconds=duration_seconds,
-                image_url=image_url,
-                image_filename=safe_name,
-            )
-            result = await asyncio.to_thread(submit_job, submit_args)
+                image_info = await asyncio.to_thread(validate_image, local_path)
+                blob_name = make_blob_name(settings, safe_name)
+                image_url = await asyncio.to_thread(upload_blob, local_path, blob_name, settings)
+
+        submit_args = build_submission_args(
+            settings,
+            profile,
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            duration_seconds=duration_seconds,
+            image_url=image_url,
+            image_filename=safe_name,
+        )
+        result = await asyncio.to_thread(submit_job, submit_args)
     except Exception as exc:
         return web.json_response({"error": str(exc)}, status=500)
 
     return web.json_response(
         {
             "job": result["job"],
+            "profile": {
+                "key": profile.key,
+                "label": profile.label,
+            },
             "length": submit_args.length,
             "fps": submit_args.fps,
-            "image": {
-                "filename": safe_name,
-                **image_info,
-            },
+            "image": (
+                {
+                    "filename": safe_name,
+                    **image_info,
+                }
+                if image_info is not None and safe_name is not None
+                else None
+            ),
             "blob_name": blob_name,
         }
     )
@@ -1556,7 +1920,7 @@ async def handle_gallery(request: web.Request) -> web.Response:
     if (
         not refresh
         and cache["payload"] is not None
-        and now - cache["payload_fetched_at"] < WAN_GALLERY_PAYLOAD_CACHE_SECONDS
+        and now - cache["payload_fetched_at"] < GALLERY_PAYLOAD_CACHE_SECONDS
     ):
         return web.json_response(cache["payload"])
 
@@ -1564,7 +1928,7 @@ async def handle_gallery(request: web.Request) -> web.Response:
         if (
             refresh
             or cache["source"] is None
-            or now - cache["source_fetched_at"] >= WAN_GALLERY_SOURCE_CACHE_SECONDS
+            or now - cache["source_fetched_at"] >= GALLERY_SOURCE_CACHE_SECONDS
         ):
             source_payload = await asyncio.to_thread(build_gallery_source_payload, settings)
             cache["source"] = source_payload
@@ -1585,10 +1949,22 @@ async def handle_health(request: web.Request) -> web.Response:
     return web.json_response(
         {
             "status": "ok",
-            "workflow": settings.workflow,
             "code_version": settings.code_version,
-            "models_version": settings.models_version,
-            "environment_version": settings.environment_version,
+            "default_profile": settings.default_profile,
+            "gallery_profile": settings.gallery_profile,
+            "profiles": {
+                key: {
+                    "label": profile.label,
+                    "workflow": profile.workflow,
+                    "environment_id": profile.environment_id,
+                    "models_version": profile.models_version,
+                    "models_path": profile.models_path,
+                    "environment_version": profile.environment_version,
+                    "supports_image": profile.supports_image,
+                    "requires_image": profile.requires_image,
+                }
+                for key, profile in settings.profiles.items()
+            },
         }
     )
 
@@ -1619,10 +1995,17 @@ def main() -> int:
             {
                 "host": settings.host,
                 "port": settings.port,
-                "workflow": settings.workflow,
+                "default_profile": settings.default_profile,
+                "gallery_profile": settings.gallery_profile,
                 "code_path": settings.code_path,
-                "models_path": settings.models_path,
-                "environment_id": settings.environment_id,
+                "profiles": {
+                    key: {
+                        "workflow": profile.workflow,
+                        "models_path": profile.models_path,
+                        "environment_id": profile.environment_id,
+                    }
+                    for key, profile in settings.profiles.items()
+                },
             },
             indent=2,
         )

@@ -27,7 +27,8 @@ append_arg WEB_SUBMIT_SUBSCRIPTION_ID --subscription-id
 append_arg WEB_SUBMIT_RESOURCE_GROUP --resource-group
 append_arg WEB_SUBMIT_WORKSPACE_NAME --workspace-name
 append_arg WEB_SUBMIT_COMPUTE --compute
-append_arg WEB_SUBMIT_ENVIRONMENT_NAME --environment-name
+append_arg WEB_SUBMIT_DEFAULT_PROFILE --default-profile
+append_arg WEB_SUBMIT_GALLERY_PROFILE --gallery-profile
 append_arg WEB_SUBMIT_ENVIRONMENT_ID --environment-id
 append_arg WEB_SUBMIT_ENVIRONMENT_VERSION --environment-version
 append_arg WEB_SUBMIT_WORKFLOW --workflow
@@ -53,6 +54,16 @@ append_arg WEB_SUBMIT_DURATION_SECONDS --duration-seconds
 append_arg WEB_SUBMIT_NEGATIVE_PROMPT --negative-prompt
 append_arg WEB_SUBMIT_SAS_TTL_HOURS --sas-ttl-hours
 append_arg WEB_SUBMIT_MAX_UPLOAD_MB --max-upload-mb
+append_arg WEB_SUBMIT_WAN_ENVIRONMENT_ID --wan-environment-id
+append_arg WEB_SUBMIT_WAN_ENVIRONMENT_VERSION --wan-environment-version
+append_arg WEB_SUBMIT_WAN_MODELS_PATH --wan-models-path
+append_arg WEB_SUBMIT_WAN_MODELS_VERSION --wan-models-version
+append_arg WEB_SUBMIT_WAN_WORKFLOW --wan-workflow
+append_arg WEB_SUBMIT_LTX_ENVIRONMENT_ID --ltx-environment-id
+append_arg WEB_SUBMIT_LTX_ENVIRONMENT_VERSION --ltx-environment-version
+append_arg WEB_SUBMIT_LTX_MODELS_PATH --ltx-models-path
+append_arg WEB_SUBMIT_LTX_MODELS_VERSION --ltx-models-version
+append_arg WEB_SUBMIT_LTX_WORKFLOW --ltx-workflow
 
 CMD+=("$@")
 
