@@ -35,6 +35,7 @@ append_arg WEB_SUBMIT_WORKFLOW --workflow
 append_arg WEB_SUBMIT_CODE_PATH --code-path
 append_arg WEB_SUBMIT_CODE_VERSION --code-version
 append_arg WEB_SUBMIT_MODELS_PATH --models-path
+append_arg WEB_SUBMIT_MODELS_ASSET_KIND --models-asset-kind
 append_arg WEB_SUBMIT_MODELS_VERSION --models-version
 append_arg WEB_SUBMIT_REMOTE_ROOT --remote-root
 append_arg WEB_SUBMIT_STORAGE_ACCOUNT --storage-account
@@ -57,13 +58,27 @@ append_arg WEB_SUBMIT_MAX_UPLOAD_MB --max-upload-mb
 append_arg WEB_SUBMIT_WAN_ENVIRONMENT_ID --wan-environment-id
 append_arg WEB_SUBMIT_WAN_ENVIRONMENT_VERSION --wan-environment-version
 append_arg WEB_SUBMIT_WAN_MODELS_PATH --wan-models-path
+append_arg WEB_SUBMIT_WAN_MODELS_ASSET_KIND --wan-models-asset-kind
 append_arg WEB_SUBMIT_WAN_MODELS_VERSION --wan-models-version
 append_arg WEB_SUBMIT_WAN_WORKFLOW --wan-workflow
 append_arg WEB_SUBMIT_LTX_ENVIRONMENT_ID --ltx-environment-id
 append_arg WEB_SUBMIT_LTX_ENVIRONMENT_VERSION --ltx-environment-version
 append_arg WEB_SUBMIT_LTX_MODELS_PATH --ltx-models-path
+append_arg WEB_SUBMIT_LTX_MODELS_ASSET_KIND --ltx-models-asset-kind
 append_arg WEB_SUBMIT_LTX_MODELS_VERSION --ltx-models-version
 append_arg WEB_SUBMIT_LTX_WORKFLOW --ltx-workflow
+append_arg WEB_SUBMIT_LTX_I2V_ENVIRONMENT_ID --ltx_i2v-environment-id
+append_arg WEB_SUBMIT_LTX_I2V_ENVIRONMENT_VERSION --ltx_i2v-environment-version
+append_arg WEB_SUBMIT_LTX_I2V_MODELS_PATH --ltx_i2v-models-path
+append_arg WEB_SUBMIT_LTX_I2V_MODELS_ASSET_KIND --ltx_i2v-models-asset-kind
+append_arg WEB_SUBMIT_LTX_I2V_MODELS_VERSION --ltx_i2v-models-version
+append_arg WEB_SUBMIT_LTX_I2V_WORKFLOW --ltx_i2v-workflow
+append_arg WEB_SUBMIT_MINIMAX_H3_ENVIRONMENT_ID --minimax_h3-environment-id
+append_arg WEB_SUBMIT_MINIMAX_H3_ENVIRONMENT_VERSION --minimax_h3-environment-version
+append_arg WEB_SUBMIT_MINIMAX_H3_MODELS_PATH --minimax_h3-models-path
+append_arg WEB_SUBMIT_MINIMAX_H3_MODELS_ASSET_KIND --minimax_h3-models-asset-kind
+append_arg WEB_SUBMIT_MINIMAX_H3_MODELS_VERSION --minimax_h3-models-version
+append_arg WEB_SUBMIT_MINIMAX_H3_WORKFLOW --minimax_h3-workflow
 
 CMD+=("$@")
 

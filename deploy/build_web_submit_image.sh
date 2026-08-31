@@ -33,7 +33,14 @@ IMAGE_NAME="${IMAGE_NAME:-web-submit-portal}"
 IMAGE_TAG="${IMAGE_TAG:-$(date -u +%Y%m%d%H%M%S)}"
 
 mkdir -p "$STAGING_DIR/azureml" "$STAGING_DIR/deploy"
-cp -a "$ROOT_DIR/azureml/." "$STAGING_DIR/azureml/"
+# Exclude generated upload/job artifacts so the image build context does not recurse through nested repo copies.
+tar \
+  --exclude='.upload_code' \
+  --exclude='.job_artifacts' \
+  --exclude='__pycache__' \
+  -C "$ROOT_DIR/azureml" \
+  -cf - \
+  . | tar -C "$STAGING_DIR/azureml" -xf -
 cp -a "$ROOT_DIR/deploy/entrypoint-web-submit.sh" "$STAGING_DIR/deploy/"
 cp -a "$ROOT_DIR/deploy/requirements-web-submit.txt" "$STAGING_DIR/deploy/"
 cp -a "$ROOT_DIR/deploy/web_submit.Dockerfile" "$STAGING_DIR/deploy/"

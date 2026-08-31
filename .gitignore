@@ -15,3 +15,5 @@
 *.mp4
 .git_backups/
 azureml/.upload_code/
+.web-submit-build.*
+azureml/.job_artifacts

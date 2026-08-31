@@ -9,9 +9,10 @@ This workspace blocks AzureML's default local staging flow with `KeyBasedAuthent
 ## How The Submitters Work
 
 - `azureml/register_and_submit.py` is the direct CLI. It resolves the workflow profile, environment, models input, and AzureML command job definition.
-- `azureml/web_submit.py` is a thin UI wrapper over the same backend. If you upload a reference image, it stores the blob under `$REMOTE_ROOT/web-inputs/...`, creates a user-delegation SAS URL, and passes that URL into `register_and_submit.py`.
+- `azureml/web_submit.py` is a thin UI wrapper over the same backend. If you upload workflow input images, it stores each blob under `$REMOTE_ROOT/web-inputs/...`, creates user-delegation SAS URLs, and passes those URLs into `register_and_submit.py`.
 - When `--code-path` is set, the job mounts the uploaded repo snapshot and runs from that mounted folder instead of letting AzureML package local code.
 - When `--models-path` is omitted, the submit script inspects the selected workflow, copies only the referenced model files plus `src/models/configs/*.yaml`, registers that bundle as a `uri_folder` data asset, and mounts it as the job's `models` input.
+- The CLI can also register or reuse that mounted models bundle as `custom_model`; use `--models-asset-kind model` for the recommended LTX workflow-bundle path described below.
 - If you already have a registered models asset for the requested version, `--skip-data-upload` reuses `azureml:<models-name>:<version>` instead of uploading it again.
 
 ## Prerequisites
@@ -37,13 +38,14 @@ export VERSION=$(date -u +%Y%m%d%H%M%S)
 export CODE_PREFIX=$REMOTE_ROOT/code/$VERSION
 export WAN_MODELS_PREFIX=$REMOTE_ROOT/models/wan/$VERSION
 export LTX_MODELS_PREFIX=$REMOTE_ROOT/models/ltx/$VERSION
+export H3_MODELS_PREFIX=$REMOTE_ROOT/models/minimax-h3/$VERSION
 ```
 
 ## Register Environments
 
 If you already have environment IDs such as `azureml:comfyui-ltx-cu128:<version>`, reuse them with `--environment-id` and skip this step.
 
-The WAN and LTX profiles use separate AzureML environment names even if you register them from the same base image:
+The WAN, LTX, and MiniMax H3 profiles use separate AzureML environment names even if you register them from the same base image:
 
 ```bash
 az acr build \
@@ -67,7 +69,7 @@ client = MLClient(
 version = os.environ["VERSION"]
 image = f"sc1mlcr.azurecr.io/comfyui-runtime:{version}"
 
-for env_name in ("comfyui-wan-cu128", "comfyui-ltx-cu128"):
+for env_name in ("comfyui-wan-cu128", "comfyui-ltx-cu128", "comfyui-minimax-h3-cu128"):
     env = Environment(
         name=env_name,
         version=version,
@@ -80,6 +82,29 @@ PY
 ```
 
 `register_and_submit.py` can also register an environment for the current version when you omit `--environment-id`. Use `--environment-image` to register from a prebuilt image, or omit it to build from `azureml/context/`.
+
+### Build A Preloaded LTX Image
+
+If you want the exact LTX first/last-frame workflow models baked into the runtime image instead of downloaded during job startup, build the preloaded image and register a matching environment version:
+
+```bash
+ACR_NAME=sc1mlcr \
+WRITE_LATEST_ENV_VERSION=1 \
+./azureml/build_ltx_preloaded_image.sh
+```
+
+The helper:
+
+- reads `azureml/workflows/ltx_2_first_last_ttp_workflow.json`
+- collects the exact model refs used by that graph
+- builds `sc1mlcr.azurecr.io/comfyui-ltx-runtime-preloaded:<tag>` on top of the current `comfyui-runtime:<base-tag>`
+- registers `comfyui-ltx-cu128:<tag>` to the preloaded image
+- registers `comfyui-wan-cu128:<tag>` to the original base image when `REGISTER_WAN_ENV=1`
+- optionally writes the new shared version into `azureml/.latest_env_version`
+
+At runtime, `bootstrap_ltx_and_run.py` now prefers the image-baked models under `COMFY_PRELOADED_MODELS_DIR`, then overlays any mounted models input, and only falls back to network downloads for anything still missing.
+
+Current status on `wannd40spot`: the verified working path is still the base runtime `azureml:comfyui-ltx-cu128:20260521201834` plus a mounted minimal workflow bundle. The preloaded LTX environment version `20260603194230` remains opt-in until it is rebuilt and revalidated on that cluster.
 
 ## Upload Code
 
@@ -114,10 +139,11 @@ The resulting code URI is:
 
 ### Reuse Remote Model Roots
 
-Keep WAN and LTX assets under different datastore roots so AzureML only mounts the family required by the selected profile:
+Keep each model family under a different datastore root so AzureML only mounts the files required by the selected profile:
 
 - WAN: `azureml://datastores/workspaceblobstore/paths/$WAN_MODELS_PREFIX/`
 - LTX: `azureml://datastores/workspaceblobstore/paths/$LTX_MODELS_PREFIX/`
+- MiniMax H3: `azureml://datastores/workspaceblobstore/paths/$H3_MODELS_PREFIX/`
 
 Each remote root should look like a ComfyUI `models/` folder, for example `diffusion_models/...`, `vae/...`, `checkpoints/...`, `text_encoders/...`, and any needed `configs/*.yaml`.
 
@@ -139,18 +165,61 @@ If you omit `--models-path`, `register_and_submit.py` reads the selected workflo
 
 This is the simplest option when you are submitting from a machine that already has the needed local models.
 
+Pass `--models-asset-kind model` if you want that minimal bundle registered as `custom_model` instead of `uri_folder`. The tested LTX path below uses the `custom_model` form.
+
+For MiniMax H3, first download the exact four-file CUDA 12.8-compatible bundle into `src/models/`:
+
+```bash
+python azureml/context/download_model_manifest.py \
+  --manifest azureml/minimax_h3_model_manifest.json \
+  --output-root src/models
+```
+
+The `minimax_h3` profile defaults to a minimal mounted `custom_model` asset and launches ComfyUI with `--lowvram --disable-smart-memory --reserve-vram 2`. It also defaults to 736x416, 56 frames at 24 fps, and one batch to leave activation headroom on AzureML GPUs.
+
+## Recommended LTX Path
+
+For the first/last-frame LTX workflow on `wannd40spot`, the current working path is:
+
+- workflow `azureml/workflows/ltx_2_first_last_ttp_workflow.json`
+- environment `azureml:comfyui-ltx-cu128:20260521201834`
+- code input `azureml://datastores/workspaceblobstore/paths/$CODE_PREFIX/`
+- models input registered as `custom_model`, for example `azureml:comfyui-ltx-workflow-models:<asset-version>`
+- CLI submission through `azureml/register_and_submit.py` with `--models-asset-kind model`
+
+Why this is the recommended path:
+
+- it mounts only the workflow-required LTX files instead of a larger profile root
+- it avoids runtime Hugging Face downloads for the required LTX files
+- it avoids the current preloaded-image issue on `wannd40spot`
+- the runtime already redirects temp and cache data to node-local scratch and uploads breadcrumbs into `user_logs`
+
+Useful user logs for this flow:
+
+- `user_logs/bootstrap_progress.jsonl`
+- `user_logs/run_workflow_job_preimport.log`
+- `user_logs/std_log.txt`
+
+The portal also supports an LTX image-to-video profile backed by `src/blueprints/Image to Video (LTX-2.3).json`. It uses the same `comfyui-ltx-cu128` environment family and mounted `ltx` model root, but requires only one reference image instead of start/end frames.
+
 ## Submit Jobs From The CLI
 
-LTX 2.3 using uploaded code plus a remote LTX models root:
+Recommended LTX 2 first/last-frame using uploaded code, a registered minimal `custom_model` asset, and signed start/end image URLs:
 
 ```bash
 python azureml/register_and_submit.py \
   --profile ltx \
   --version "$VERSION" \
-  --environment-id "azureml:comfyui-ltx-cu128:$VERSION" \
+  --environment-id "azureml:comfyui-ltx-cu128:20260521201834" \
   --code-path "azureml://datastores/workspaceblobstore/paths/$CODE_PREFIX/" \
-  --models-path "azureml://datastores/workspaceblobstore/paths/$LTX_MODELS_PREFIX/" \
+  --models-path "azureml:comfyui-ltx-workflow-models:<asset-version>" \
+  --models-asset-kind model \
   --compute "$AZUREML_COMPUTE" \
+  --clip-text-encode-prompt "cinematic harbor city slowly transitions from the first frame into the last frame" \
+  --start-image-url "<signed-start-image-url>" \
+  --start-image-filename start.png \
+  --end-image-url "<signed-end-image-url>" \
+  --end-image-filename end.png \
   --stream
 ```
 
@@ -169,15 +238,36 @@ python azureml/register_and_submit.py \
   --stream
 ```
 
-LTX 2.3 using uploaded code and an auto-staged minimal models asset from local `src/models/`:
+MiniMax H3 image-to-video with native audio using an auto-staged minimal model asset:
+
+```bash
+python azureml/register_and_submit.py \
+  --profile minimax_h3 \
+  --version "$VERSION" \
+  --environment-id "azureml:comfyui-minimax-h3-cu128:$VERSION" \
+  --code-path "azureml://datastores/workspaceblobstore/paths/$CODE_PREFIX/" \
+  --compute "$AZUREML_COMPUTE" \
+  --positive-prompt "the subject turns toward camera; audio: soft wind and synchronized footsteps" \
+  --input-image-url "<signed-image-url>" \
+  --input-image-filename input.png \
+  --stream
+```
+
+LTX 2 first/last-frame using uploaded code and an auto-staged minimal `custom_model` asset from local `src/models/`:
 
 ```bash
 python azureml/register_and_submit.py \
   --profile ltx \
   --version "$VERSION" \
-  --environment-id "azureml:comfyui-ltx-cu128:$VERSION" \
+  --environment-id "azureml:comfyui-ltx-cu128:20260521201834" \
   --code-path "azureml://datastores/workspaceblobstore/paths/$CODE_PREFIX/" \
+  --models-asset-kind model \
   --compute "$AZUREML_COMPUTE" \
+  --clip-text-encode-prompt "cinematic harbor city slowly transitions from the first frame into the last frame" \
+  --start-image-url "<signed-start-image-url>" \
+  --start-image-filename start.png \
+  --end-image-url "<signed-end-image-url>" \
+  --end-image-filename end.png \
   --stream
 ```
 
@@ -191,11 +281,13 @@ python azureml/web_submit.py --default-profile ltx --gallery-profile ltx
 
 The portal:
 
-- lets you switch between the WAN and LTX profiles from the UI
-- allows LTX text-to-video runs with no reference image
-- uploads reference images to blob storage and passes a SAS URL into the shared submit backend
+- lets you switch between WAN, MiniMax H3, LTX image-to-video, and LTX first/last-frame profiles from the UI
+- labels the LTX primary prompt field as `CLIP Text Encode (Prompt)` to match the workflow node
+- requires start/end frame uploads for LTX first/last-frame interpolation jobs
+- uploads workflow input images to blob storage and passes SAS URLs into the shared submit backend
 - reads `azureml/.current_version` for the default code version
 - reads `azureml/.latest_env_version` for the shared default environment version
+- currently follows the shared default models-input behavior; use the CLI when you need `--models-asset-kind model` for the recommended LTX `custom_model` workflow bundle
 - keeps the gallery focused on completed LTX jobs by default
 
 Useful overrides:
@@ -206,7 +298,7 @@ python azureml/web_submit.py \
   --gallery-profile ltx \
   --wan-environment-id "azureml:comfyui-wan-cu128:20260518145823" \
   --wan-models-version 20260518231130 \
-  --ltx-environment-id "azureml:comfyui-ltx-cu128:20260521093556" \
+  --ltx-environment-id "azureml:comfyui-ltx-cu128:20260521201834" \
   --ltx-models-version 20260521093556
 ```
 

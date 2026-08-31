@@ -888,6 +888,26 @@ from .quant_ops import (
 )
 
 
+def _swiglu_eager(x):
+    gate, up = x.chunk(2, dim=-1)
+    return torch.nn.functional.silu(gate).mul_(up)
+
+
+INPUT_ACT_EAGER = {
+    "gelu_tanh": lambda x: torch.nn.functional.gelu(x, approximate="tanh"),
+    "swiglu": _swiglu_eager,
+}
+
+
+def linear_input_act(linear, x, input_act):
+    """Apply an activation immediately before a linear layer.
+
+    Kept as a helper so quantized backends can fuse this operation while older
+    CUDA runtimes retain a correct eager fallback.
+    """
+    return linear(INPUT_ACT_EAGER[input_act](x))
+
+
 class QuantLinearFunc(torch.autograd.Function):
     """Custom autograd function for quantized linear: quantized forward, optionally FP8 backward.
 
@@ -1160,9 +1180,10 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
                         quant_conf["full_precision_matrix_mult"] = True
                     sd["{}comfy_quant".format(prefix)] = torch.tensor(list(json.dumps(quant_conf).encode('utf-8')), dtype=torch.uint8)
 
-                    input_scale = getattr(self, 'input_scale', None)
-                    if input_scale is not None:
-                        sd["{}input_scale".format(prefix)] = input_scale
+                    for param_name in ("input_scale", "pre_quant_scale"):
+                        param = getattr(self, param_name, None)
+                        if param is not None:
+                            sd[f"{prefix}{param_name}"] = param
                 else:
                     sd["{}weight".format(prefix)] = self.weight
                 return sd
@@ -1178,6 +1199,12 @@ def mixed_precision_ops(quant_config={}, compute_dtype=torch.bfloat16, full_prec
 
             def forward(self, input, *args, **kwargs):
                 run_every_op()
+
+                pre_quant_scale = getattr(self, 'pre_quant_scale', None)
+                if pre_quant_scale is not None:
+                    input = input * comfy.model_management.cast_to_device(
+                        pre_quant_scale, input.device, input.dtype
+                    )
 
                 input_shape = input.shape
                 reshaped_3d = False

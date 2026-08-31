@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 import json
 from pathlib import Path
@@ -11,21 +12,34 @@ import tempfile
 from typing import Any
 
 from azure.ai.ml import Input, MLClient, Output, command
-from azure.ai.ml.entities import BuildContext, Data, Environment
+from azure.ai.ml.constants import AssetTypes
+from azure.ai.ml.entities import BuildContext, Data, Environment, Model
 
 try:
     from .credential import build_credential
     from .aml_project_layout import models_root as resolve_models_root
     from .aml_project_layout import project_root as resolve_project_root
     from . import defaults as aml_defaults
-    from .workflow_profiles import PROFILES, WorkflowProfile, get_profile
+    from .workflow_profiles import (
+        PROFILES,
+        WorkflowProfile,
+        all_image_input_keys,
+        duration_seconds_to_length,
+        get_profile,
+    )
     from .workflow_utils import load_workflow_payload, stage_models_package
 except ImportError:
     from credential import build_credential
     from aml_project_layout import models_root as resolve_models_root
     from aml_project_layout import project_root as resolve_project_root
     import defaults as aml_defaults
-    from workflow_profiles import PROFILES, WorkflowProfile, get_profile
+    from workflow_profiles import (
+        PROFILES,
+        WorkflowProfile,
+        all_image_input_keys,
+        duration_seconds_to_length,
+        get_profile,
+    )
     from workflow_utils import load_workflow_payload, stage_models_package
 
 
@@ -40,6 +54,10 @@ DEFAULT_MODELS_NAME = aml_defaults.DEFAULT_MODELS_NAME
 COMPUTE_HELP = aml_defaults.COMPUTE_HELP
 MISSING_COMPUTE_ERROR = aml_defaults.MISSING_COMPUTE_ERROR
 normalize_compute_name = aml_defaults.normalize_compute_name
+
+MODELS_ASSET_KIND_DATA = "data"
+MODELS_ASSET_KIND_MODEL = "model"
+MODELS_ASSET_KINDS = (MODELS_ASSET_KIND_DATA, MODELS_ASSET_KIND_MODEL)
 
 
 def parse_args() -> argparse.Namespace:
@@ -65,7 +83,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--models-path",
         default=None,
-        help="Remote AzureML datastore URI or azureml:<data>:<version> reference for the models input.",
+        help=(
+            "Remote AzureML datastore URI or workspace asset reference for the models input. "
+            "When --models-asset-kind=model, pass an azureml:<model>:<version> reference."
+        ),
+    )
+    parser.add_argument(
+        "--models-asset-kind",
+        choices=MODELS_ASSET_KINDS,
+        default=None,
+        help=(
+            "How to treat the models input and auto-staged workflow bundle. "
+            "'data' preserves the existing uri_folder flow. "
+            "'model' registers the minimal workflow bundle as a custom_model asset "
+            "and mounts it as a model input."
+        ),
     )
     parser.add_argument(
         "--environment-id",
@@ -83,9 +115,14 @@ def parse_args() -> argparse.Namespace:
         help="Repo-relative path to the workflow JSON. Supports API prompts and editor workflows.",
     )
     parser.add_argument(
+        "--skip-model-upload",
         "--skip-data-upload",
+        dest="skip_data_upload",
         action="store_true",
-        help="Reuse an existing data asset version instead of uploading the local models/ folder.",
+        help=(
+            "Reuse an existing registered models asset version instead of uploading a new minimal bundle. "
+            "For --models-asset-kind=data this expects a data asset; for model it expects a custom_model asset."
+        ),
     )
     parser.add_argument(
         "--stream",
@@ -99,7 +136,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--positive-prompt",
-        default="drone video of men working in factory along side robotic arms",
+        "--clip-text-encode-prompt",
+        dest="positive_prompt",
+        default=None,
+        help=(
+            "Positive prompt override. For the LTX profile, --clip-text-encode-prompt "
+            "maps to the workflow's CLIP Text Encode (Prompt) node."
+        ),
     )
     parser.add_argument(
         "--negative-prompt",
@@ -113,17 +156,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--denoise", type=float, default=None)
     parser.add_argument("--width", type=int, default=None)
     parser.add_argument("--height", type=int, default=None)
+    parser.add_argument("--duration-seconds", type=float, default=None)
     parser.add_argument("--length", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--fps", type=float, default=None)
     parser.add_argument("--filename-prefix", default=None)
-    parser.add_argument("--input-image-url", default=None)
-    parser.add_argument("--input-image-filename", default=None)
+    for key in all_image_input_keys():
+        flag_prefix = key.replace("_", "-")
+        parser.add_argument(f"--{flag_prefix}-url", default=None)
+        parser.add_argument(f"--{flag_prefix}-filename", default=None)
     args = parser.parse_args()
     args.compute = normalize_compute_name(args.compute)
     if not args.compute:
         parser.error(MISSING_COMPUTE_ERROR)
     apply_profile_defaults(args)
+    validate_required_image_inputs(parser, args)
     return args
 
 
@@ -131,28 +178,48 @@ def apply_profile_defaults(args: argparse.Namespace) -> None:
     profile = get_profile(args.profile)
     args.environment_name = args.environment_name or profile.environment_name
     args.models_name = args.models_name or profile.models_name
+    args.models_asset_kind = args.models_asset_kind or profile.models_asset_kind
     args.workflow = args.workflow or profile.workflow
     args.negative_prompt = args.negative_prompt or profile.negative_prompt
-    args.steps = profile.steps if args.steps is None else args.steps
-    args.cfg = profile.cfg if args.cfg is None else args.cfg
-    args.sampler_name = profile.sampler_name if args.sampler_name is None else args.sampler_name
-    args.scheduler = profile.scheduler if args.scheduler is None else args.scheduler
-    args.denoise = profile.denoise if args.denoise is None else args.denoise
+    if args.steps is None and profile.steps is not None:
+        args.steps = profile.steps
+    if args.cfg is None and profile.cfg is not None:
+        args.cfg = profile.cfg
+    if args.sampler_name is None and profile.sampler_name is not None:
+        args.sampler_name = profile.sampler_name
+    if args.scheduler is None and profile.scheduler is not None:
+        args.scheduler = profile.scheduler
+    if args.denoise is None and profile.denoise is not None:
+        args.denoise = profile.denoise
     args.width = profile.width if args.width is None else args.width
     args.height = profile.height if args.height is None else args.height
-    if args.length is None:
-        args.length = default_profile_length(profile)
     args.batch_size = profile.batch_size if args.batch_size is None else args.batch_size
     args.fps = profile.fps if args.fps is None else args.fps
     args.filename_prefix = profile.filename_prefix if args.filename_prefix is None else args.filename_prefix
+    if args.duration_seconds is None:
+        if args.length is not None and profile.length_mode == "seconds_plus_one" and args.fps:
+            args.duration_seconds = max(1.0, (args.length - 1) / args.fps)
+        else:
+            args.duration_seconds = profile.duration_seconds
+    if profile.length_mode == "seconds_plus_one":
+        args.duration_seconds = max(1.0, int(float(args.duration_seconds) + 0.5))
+    if args.length is None:
+        args.length = duration_seconds_to_length(profile, args.duration_seconds, fps=args.fps)
 
 
 def default_profile_length(profile: WorkflowProfile) -> int:
-    target_frames = max(1, round(profile.duration_seconds * profile.fps))
-    remainder = (target_frames - 1) % profile.frame_quantum
-    if remainder:
-        target_frames += profile.frame_quantum - remainder
-    return int(target_frames)
+    return duration_seconds_to_length(profile, profile.duration_seconds, fps=profile.fps)
+
+
+def validate_required_image_inputs(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    profile = get_profile(args.profile)
+    for spec in profile.image_inputs:
+        if not spec.required:
+            continue
+        if getattr(args, f"{spec.key}_url", None):
+            continue
+        flag = f"--{spec.key.replace('_', '-')}-url"
+        parser.error(f"{spec.label} is required for the {profile.label} profile. Provide {flag}.")
 
 
 def resolved_profile(args: argparse.Namespace) -> WorkflowProfile:
@@ -170,6 +237,10 @@ def ml_client(args: argparse.Namespace) -> MLClient:
         resource_group_name=args.resource_group,
         workspace_name=args.workspace_name,
     )
+
+
+def models_asset_kind(args: argparse.Namespace) -> str:
+    return getattr(args, "models_asset_kind", MODELS_ASSET_KIND_DATA)
 
 
 def register_environment(client: MLClient, args: argparse.Namespace, root: Path) -> Environment:
@@ -194,7 +265,8 @@ def register_environment(client: MLClient, args: argparse.Namespace, root: Path)
     return client.environments.create_or_update(env)
 
 
-def register_models_data(client: MLClient, args: argparse.Namespace, root: Path) -> Data:
+@contextmanager
+def staged_models_bundle(args: argparse.Namespace, root: Path):
     profile = resolved_profile(args)
     models_dir = resolve_models_root(root)
     if not models_dir.is_dir():
@@ -208,6 +280,11 @@ def register_models_data(client: MLClient, args: argparse.Namespace, root: Path)
     with tempfile.TemporaryDirectory(prefix=f"aml-models-{profile.key}-") as temp_dir:
         staged_models_dir = Path(temp_dir) / "models"
         stage_models_package(models_dir, staged_models_dir, workflow_payload)
+        yield profile, staged_models_dir
+
+
+def register_models_data(client: MLClient, args: argparse.Namespace, root: Path) -> Data:
+    with staged_models_bundle(args, root) as (profile, staged_models_dir):
         data = Data(
             name=args.models_name,
             version=args.version,
@@ -216,6 +293,32 @@ def register_models_data(client: MLClient, args: argparse.Namespace, root: Path)
             type="uri_folder",
         )
         return client.data.create_or_update(data)
+
+
+def register_models_model(client: MLClient, args: argparse.Namespace, root: Path) -> Model:
+    with staged_models_bundle(args, root) as (profile, staged_models_dir):
+        model = Model(
+            name=args.models_name,
+            version=args.version,
+            description=f"Minimal ComfyUI model package for the {profile.label} workflow.",
+            path=str(staged_models_dir),
+            type=AssetTypes.CUSTOM_MODEL,
+        )
+        return client.models.create_or_update(model)
+
+
+def build_models_input(models_ref: str, *, asset_kind: str) -> Input:
+    if asset_kind == MODELS_ASSET_KIND_MODEL:
+        return Input(type=AssetTypes.CUSTOM_MODEL, path=models_ref, mode="ro_mount")
+    return Input(type="uri_folder", path=models_ref, mode="ro_mount")
+
+
+def workspace_asset_ref(name: str | None, version: str | None, fallback: str | None = None) -> str:
+    if name and version:
+        return f"azureml:{name}:{version}"
+    if fallback:
+        return fallback
+    raise ValueError("Could not determine a workspace asset reference.")
 
 
 def build_job(
@@ -232,60 +335,73 @@ def build_job(
             "python -m pip install --upgrade pip setuptools wheel && "
             "python -m pip install -r azureml/context/requirements-azureml-runtime.txt && "
         )
-    runner_script = "azureml/bootstrap_ltx_and_run.py" if profile.key == "ltx" else "azureml/run_workflow_job.py"
+    runner_script = "azureml/bootstrap_ltx_and_run.py" if profile.uses_ltx_runner else "azureml/run_workflow_job.py"
     workflow_arg = shlex.quote(args.workflow)
     runner_script_arg = shlex.quote(runner_script)
     inputs = {
-        "models": Input(type="uri_folder", path=models_ref, mode="ro_mount"),
-        "positive_prompt": args.positive_prompt,
-        "negative_prompt": args.negative_prompt,
-        "seed": args.seed,
-        "steps": args.steps,
-        "cfg": args.cfg,
-        "sampler_name": args.sampler_name,
-        "scheduler": args.scheduler,
-        "denoise": args.denoise,
-        "width": args.width,
-        "height": args.height,
-        "length": args.length,
-        "batch_size": args.batch_size,
-        "fps": args.fps,
-        "filename_prefix": args.filename_prefix,
+        "models": build_models_input(models_ref, asset_kind=models_asset_kind(args)),
     }
-    if args.input_image_url is not None:
-        inputs["input_image_url"] = args.input_image_url
-    if args.input_image_filename is not None:
-        inputs["input_image_filename"] = args.input_image_filename
+    runner_command_parts = [
+        f"python {runner_script_arg}",
+        f"--workflow {workflow_arg}",
+        "--models-dir ${{inputs.models}}",
+        "--output-dir ${{outputs.generated}}",
+        "--startup-timeout 900",
+        "--run-timeout 7200",
+    ]
+    if profile.comfy_low_vram:
+        runner_command_parts.append("--comfy-low-vram")
+    if profile.comfy_disable_smart_memory:
+        runner_command_parts.append("--comfy-disable-smart-memory")
+    if profile.comfy_reserve_vram_gb is not None:
+        runner_command_parts.append(f"--comfy-reserve-vram {profile.comfy_reserve_vram_gb:g}")
 
-    runner_command = (
-        command_prefix
-        + f"python {runner_script_arg} "
-        + f"--workflow {workflow_arg} "
-        + "--models-dir ${{inputs.models}} "
-        + "--output-dir ${{outputs.generated}} "
-        + "--positive-prompt \"${{inputs.positive_prompt}}\" "
-        + "--negative-prompt \"${{inputs.negative_prompt}}\" "
-        + "--seed ${{inputs.seed}} "
-        + "--steps ${{inputs.steps}} "
-        + "--cfg ${{inputs.cfg}} "
-        + "--sampler-name ${{inputs.sampler_name}} "
-        + "--scheduler ${{inputs.scheduler}} "
-        + "--denoise ${{inputs.denoise}} "
-        + "--width ${{inputs.width}} "
-        + "--height ${{inputs.height}} "
-        + "--length ${{inputs.length}} "
-        + "--batch-size ${{inputs.batch_size}} "
-        + "--fps ${{inputs.fps}} "
-        + "--filename-prefix \"${{inputs.filename_prefix}}\" "
-        + "--startup-timeout 900 "
-        + "--run-timeout 7200"
+    def append_input(
+        name: str,
+        value: Any,
+        *,
+        flag_name: str | None = None,
+        quote: bool = False,
+    ) -> None:
+        if value is None:
+            return
+        inputs[name] = value
+        rendered_value = (
+            '"${{inputs.%s}}"' % name
+            if quote
+            else "${{inputs.%s}}" % name
+        )
+        runner_flag = flag_name or name
+        runner_command_parts.append(f"--{runner_flag.replace('_', '-')} {rendered_value}")
+
+    positive_prompt_input_name = profile.submit_prompt_input_name
+    append_input(
+        positive_prompt_input_name,
+        args.positive_prompt,
+        flag_name="positive_prompt",
+        quote=True,
     )
+    append_input("negative_prompt", args.negative_prompt, quote=True)
+    append_input("seed", args.seed)
+    append_input("steps", args.steps)
+    append_input("cfg", args.cfg)
+    append_input("sampler_name", args.sampler_name, quote=True)
+    append_input("scheduler", args.scheduler, quote=True)
+    append_input("denoise", args.denoise)
+    append_input("width", args.width)
+    append_input("height", args.height)
+    append_input("duration_seconds", args.duration_seconds)
+    append_input("length", args.length)
+    append_input("batch_size", args.batch_size)
+    append_input("fps", args.fps)
+    append_input("filename_prefix", args.filename_prefix, quote=True)
+    for key in all_image_input_keys():
+        append_input(f"{key}_url", getattr(args, f"{key}_url", None), quote=True)
+        append_input(f"{key}_filename", getattr(args, f"{key}_filename", None), quote=True)
+
+    runner_command = command_prefix + " ".join(runner_command_parts)
     if profile.enable_custom_nodes:
         runner_command += " --enable-custom-nodes"
-    if args.input_image_url is not None:
-        runner_command += " --input-image-url \"${{inputs.input_image_url}}\""
-    if args.input_image_filename is not None:
-        runner_command += " --input-image-filename \"${{inputs.input_image_filename}}\""
 
     command_kwargs = {
         "command": runner_command,
@@ -301,7 +417,7 @@ def build_job(
 
     if args.code_path:
         inputs["repo"] = Input(type="uri_folder", path=args.code_path, mode="ro_mount")
-        command_kwargs["command"] = f"cd \"${{inputs.repo}}\" && {runner_command}"
+        command_kwargs["command"] = f"cd \"${{{{inputs.repo}}}}\" && {runner_command}"
     else:
         command_kwargs["code"] = str(root)
 
@@ -328,20 +444,28 @@ def resolve_environment_ref(client: MLClient, args: argparse.Namespace, root: Pa
 
 
 def resolve_models_ref(client: MLClient, args: argparse.Namespace, root: Path) -> tuple[str, dict[str, Any]]:
+    asset_kind = models_asset_kind(args)
     if args.models_path:
         models_ref = args.models_path
-        models_info = {"id": models_ref}
+        models_info = {"id": models_ref, "asset_kind": asset_kind}
     elif args.skip_data_upload:
-        models_ref = f"azureml:{args.models_name}:{args.version}"
+        models_ref = workspace_asset_ref(args.models_name, args.version)
         models_info = {
             "name": args.models_name,
             "version": args.version,
             "id": models_ref,
+            "asset_kind": asset_kind,
         }
+    elif asset_kind == MODELS_ASSET_KIND_MODEL:
+        model = register_models_model(client, args, root)
+        models_ref = workspace_asset_ref(getattr(model, "name", None), getattr(model, "version", None), model.id)
+        models_info = summarize_asset(model)
+        models_info["asset_kind"] = asset_kind
     else:
         data = register_models_data(client, args, root)
         models_ref = data.id or f"azureml:{args.models_name}:{args.version}"
         models_info = summarize_asset(data)
+        models_info["asset_kind"] = asset_kind
     return models_ref, models_info
 
 

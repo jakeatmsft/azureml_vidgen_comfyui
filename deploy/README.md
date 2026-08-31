@@ -43,14 +43,20 @@ The most important portal settings are:
 - `WEB_SUBMIT_CODE_VERSION`
 - `WEB_SUBMIT_LTX_ENVIRONMENT_ID`
 - `WEB_SUBMIT_LTX_MODELS_VERSION`
+- `WEB_SUBMIT_LTX_I2V_ENVIRONMENT_ID`
+- `WEB_SUBMIT_LTX_I2V_MODELS_VERSION`
 - `WEB_SUBMIT_WAN_ENVIRONMENT_ID`
 - `WEB_SUBMIT_WAN_MODELS_VERSION`
+- `WEB_SUBMIT_MINIMAX_H3_ENVIRONMENT_ID`
+- `WEB_SUBMIT_MINIMAX_H3_MODELS_VERSION`
 
 If you already know the exact remote AML URIs, you can set:
 
 - `WEB_SUBMIT_CODE_PATH`
 - `WEB_SUBMIT_LTX_MODELS_PATH`
+- `WEB_SUBMIT_LTX_I2V_MODELS_PATH`
 - `WEB_SUBMIT_WAN_MODELS_PATH`
+- `WEB_SUBMIT_MINIMAX_H3_MODELS_PATH`
 
 Those override the version-derived datastore paths.
 
@@ -75,7 +81,7 @@ The script creates a public container group and prints the resulting URL.
 When you publish a new code snapshot or profile-specific AML asset:
 
 1. Update `WEB_SUBMIT_CODE_VERSION`.
-2. Update the LTX or WAN environment/model version variables that changed.
+2. Update the WAN, MiniMax H3, LTX first/last-frame, or LTX image-to-video environment/model version variables that changed.
 3. Re-run `bash deploy/deploy_web_submit_aci.sh deploy/web_submit_aci.env`.
 
 You only need to rebuild the container image when the portal code itself changes.
@@ -83,5 +89,5 @@ You only need to rebuild the container image when the portal code itself changes
 ## Notes
 
 - The container listens on `0.0.0.0:${PORT:-8080}`.
-- The hosted portal exposes the WAN/LTX selector from the UI.
+- The hosted portal exposes four model options from the UI: WAN, MiniMax H3, LTX image-to-video, and LTX first/last frame.
 - The image contains the portal only, not the full ComfyUI runtime.

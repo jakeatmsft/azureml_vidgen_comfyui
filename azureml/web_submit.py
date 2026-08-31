@@ -26,11 +26,23 @@ from azure.storage.blob import BlobSasPermissions, BlobServiceClient, generate_b
 try:
     from .credential import build_credential
     from . import register_and_submit as aml_submit
-    from .workflow_profiles import PROFILES, WorkflowProfile, get_profile
+    from .workflow_profiles import (
+        PROFILES,
+        ImageInputSpec,
+        WorkflowProfile,
+        duration_seconds_to_length,
+        get_profile,
+    )
 except ImportError:
     from credential import build_credential
     import register_and_submit as aml_submit
-    from workflow_profiles import PROFILES, WorkflowProfile, get_profile
+    from workflow_profiles import (
+        PROFILES,
+        ImageInputSpec,
+        WorkflowProfile,
+        duration_seconds_to_length,
+        get_profile,
+    )
 
 
 GALLERY_LIMIT = 12
@@ -46,30 +58,35 @@ class ProfileSettings:
     key: str
     label: str
     description: str
+    prompt_label: str
     workflow: str
     environment_name: str
     environment_id: str
     environment_version: str
     models_name: str
     models_path: str
+    models_asset_kind: str
     models_version: str
     experiment_name: str
     display_name_prefix: str
     width: int
     height: int
     fps: float
-    steps: int
-    cfg: float
-    sampler_name: str
-    scheduler: str
-    denoise: float
+    steps: int | None
+    cfg: float | None
+    sampler_name: str | None
+    scheduler: str | None
+    denoise: float | None
     batch_size: int
     filename_prefix: str
     duration_seconds: float
+    duration_step_seconds: float
     negative_prompt: str
+    length_mode: str
     frame_quantum: int
     supports_image: bool
     requires_image: bool
+    image_inputs: tuple[ImageInputSpec, ...]
 
 
 @dataclass(frozen=True)
@@ -113,6 +130,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--code-path", default=None)
     parser.add_argument("--code-version", default=None)
     parser.add_argument("--models-path", default=None)
+    parser.add_argument("--models-asset-kind", choices=aml_submit.MODELS_ASSET_KINDS, default=None)
     parser.add_argument("--models-version", default=None)
     parser.add_argument("--remote-root", default="codex/comfyui")
     parser.add_argument("--storage-account", default="sc1mlworkspace1687429816")
@@ -139,6 +157,11 @@ def parse_args() -> argparse.Namespace:
         parser.add_argument(f"--{profile_key}-environment-id", default=None)
         parser.add_argument(f"--{profile_key}-environment-version", default=None)
         parser.add_argument(f"--{profile_key}-models-path", default=None)
+        parser.add_argument(
+            f"--{profile_key}-models-asset-kind",
+            choices=aml_submit.MODELS_ASSET_KINDS,
+            default=None,
+        )
         parser.add_argument(f"--{profile_key}-models-version", default=None)
         parser.add_argument(f"--{profile_key}-workflow", default=None)
     args = parser.parse_args()
@@ -185,6 +208,11 @@ def _resolve_profile_settings(
         or (args.models_path if is_default_profile else None)
         or f"azureml://datastores/workspaceblobstore/paths/{args.remote_root}/models/{profile.models_subdir}/{models_version}/"
     )
+    models_asset_kind = (
+        _profile_override(args, profile.key, "models_asset_kind")
+        or (args.models_asset_kind if is_default_profile else None)
+        or profile.models_asset_kind
+    )
     environment_version = (
         _profile_override(args, profile.key, "environment_version")
         or (args.environment_version if is_default_profile else None)
@@ -199,12 +227,14 @@ def _resolve_profile_settings(
         key=profile.key,
         label=profile.label,
         description=profile.description,
+        prompt_label=profile.prompt_label,
         workflow=workflow,
         environment_name=profile.environment_name,
         environment_id=environment_id,
         environment_version=environment_version,
         models_name=profile.models_name,
         models_path=models_path,
+        models_asset_kind=models_asset_kind,
         models_version=models_version,
         experiment_name=profile.experiment_name,
         display_name_prefix=profile.display_name_prefix,
@@ -229,14 +259,17 @@ def _resolve_profile_settings(
             if is_default_profile and args.duration_seconds is not None
             else profile.duration_seconds
         ),
+        duration_step_seconds=profile.duration_step_seconds,
         negative_prompt=(
             args.negative_prompt
             if is_default_profile and args.negative_prompt is not None
             else profile.negative_prompt
         ),
+        length_mode=profile.length_mode,
         frame_quantum=profile.frame_quantum,
         supports_image=profile.supports_image,
         requires_image=profile.requires_image,
+        image_inputs=profile.image_inputs,
     )
 
 
@@ -296,14 +329,9 @@ def sanitize_filename(name: str) -> str:
     return cleaned[:120]
 
 
-def seconds_to_model_length(seconds: float, fps: float, frame_quantum: int) -> int:
-    if seconds <= 0:
-        raise ValueError("Duration must be greater than 0 seconds.")
-    target_frames = max(1, round(seconds * fps))
-    remainder = (target_frames - 1) % frame_quantum
-    if remainder:
-        target_frames += frame_quantum - remainder
-    return int(target_frames)
+def profile_duration_to_length(profile: ProfileSettings, seconds: float) -> int:
+    workflow_profile = get_profile(profile.key)
+    return duration_seconds_to_length(workflow_profile, seconds, fps=profile.fps)
 
 
 def validate_image(path: Path) -> dict[str, int | str]:
@@ -351,8 +379,7 @@ def build_submission_args(
     prompt: str,
     negative_prompt: str,
     duration_seconds: float,
-    image_url: str | None,
-    image_filename: str | None,
+    uploaded_images: dict[str, dict[str, object]],
 ) -> argparse.Namespace:
     submit_args = argparse.Namespace(
         subscription_id=settings.subscription_id,
@@ -365,6 +392,7 @@ def build_submission_args(
         version=utc_version(),
         code_path=settings.code_path,
         models_path=profile.models_path,
+        models_asset_kind=profile.models_asset_kind,
         environment_id=profile.environment_id,
         environment_image=None,
         workflow=profile.workflow,
@@ -381,13 +409,26 @@ def build_submission_args(
         denoise=profile.denoise,
         width=profile.width,
         height=profile.height,
-        length=seconds_to_model_length(duration_seconds, profile.fps, profile.frame_quantum),
+        duration_seconds=duration_seconds,
+        length=profile_duration_to_length(profile, duration_seconds),
         batch_size=profile.batch_size,
         fps=profile.fps,
         filename_prefix=profile.filename_prefix,
-        input_image_url=image_url,
-        input_image_filename=image_filename,
     )
+    for spec in profile.image_inputs:
+        image_payload = uploaded_images.get(spec.key)
+        setattr(
+            submit_args,
+            f"{spec.key}_url",
+            str(image_payload["url"]) if image_payload is not None and image_payload.get("url") else None,
+        )
+        setattr(
+            submit_args,
+            f"{spec.key}_filename",
+            str(image_payload["filename"])
+            if image_payload is not None and image_payload.get("filename")
+            else None,
+        )
     return submit_args
 
 
@@ -493,6 +534,43 @@ def gallery_studio_url(job: object) -> str | None:
     if studio_url:
         return str(studio_url)
     return None
+
+
+def gallery_image_specs(settings: AppSettings, profile: ProfileSettings | None) -> tuple[ImageInputSpec, ...]:
+    if profile is not None:
+        return profile.image_inputs
+
+    ordered_specs: list[ImageInputSpec] = []
+    seen_keys: set[str] = set()
+    for candidate_profile in settings.profiles.values():
+        for spec in candidate_profile.image_inputs:
+            if spec.key in seen_keys:
+                continue
+            seen_keys.add(spec.key)
+            ordered_specs.append(spec)
+    return tuple(ordered_specs)
+
+
+def gallery_input_images(
+    job: object,
+    settings: AppSettings,
+    profile: ProfileSettings | None,
+) -> list[dict[str, str | None]]:
+    images: list[dict[str, str | None]] = []
+    for spec in gallery_image_specs(settings, profile):
+        image_url = gallery_input_value(job, f"{spec.key}_url")
+        if not image_url:
+            continue
+        images.append(
+            {
+                "key": spec.key,
+                "label": spec.label,
+                "filename": gallery_input_value(job, f"{spec.key}_filename"),
+                "blob_name": blob_name_from_url(image_url, settings.storage_container),
+                "url": image_url,
+            }
+        )
+    return images
 
 
 def gallery_output_layout(job_name: str, blob_name: str) -> str:
@@ -620,14 +698,15 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
             continue
         poster_blob = pick_gallery_poster_blob(blobs, job.name, video_blob)
 
-        input_image_url = gallery_input_value(job, "input_image_url")
-        input_image_blob_name = blob_name_from_url(input_image_url, settings.storage_container)
-
+        images = gallery_input_images(job, settings, profile)
         fps = maybe_float(gallery_input_value(job, "fps"))
         length = maybe_int(gallery_input_value(job, "length"))
         width = maybe_int(gallery_input_value(job, "width"))
         height = maybe_int(gallery_input_value(job, "height"))
-        duration_seconds = round(length / fps, 2) if fps and length else None
+        duration_seconds = (
+            maybe_float(gallery_input_value(job, "duration_seconds"))
+            or (round(length / fps, 2) if fps and length else None)
+        )
         created_at = getattr(getattr(job, "creation_context", None), "created_at", None)
         video_blob_name = str(getattr(video_blob, "name", ""))
         video_size = getattr(video_blob, "size", None)
@@ -642,7 +721,11 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
                 if profile is not None
                 else (experiment_name.removeprefix("comfyui-").upper() or "ComfyUI")
             ),
-            "prompt": gallery_input_value(job, "positive_prompt") or "",
+            "prompt": (
+                gallery_input_value(job, "positive_prompt")
+                or gallery_input_value(job, "clip_text_encode_prompt")
+                or ""
+            ),
             "created_at": isoformat_or_none(created_at),
             "created_by": getattr(getattr(job, "creation_context", None), "created_by", None),
             "studio_url": gallery_studio_url(job),
@@ -651,9 +734,7 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
             "output_layout": gallery_output_layout(job.name, video_blob_name),
             "video_size_mb": round(video_size / (1024 * 1024), 2) if isinstance(video_size, int | float) else None,
             "poster_blob_name": str(getattr(poster_blob, "name", "")) if poster_blob is not None else None,
-            "input_image_blob_name": input_image_blob_name,
-            "input_image_url": input_image_url if input_image_blob_name is None else None,
-            "input_image_filename": gallery_input_value(job, "input_image_filename"),
+            "images": images,
             "width": width,
             "height": height,
             "fps": fps,
@@ -697,7 +778,7 @@ def build_gallery_payload(
         item = dict(raw_item)
         video_blob_name = str(item.pop("video_blob_name", "") or "")
         poster_blob_name = item.pop("poster_blob_name", None)
-        input_image_blob_name = item.pop("input_image_blob_name", None)
+        raw_images = item.pop("images", [])
 
         if not video_blob_name:
             continue
@@ -720,14 +801,23 @@ def build_gallery_payload(
             if poster_blob_name
             else None
         )
-        if input_image_blob_name:
-            item["input_image_url"] = make_signed_blob_url(
-                settings,
-                str(input_image_blob_name),
-                user_delegation_key=user_delegation_key,
-                start_time=start_time,
-                expiry_time=expiry_time,
-            )
+        images: list[dict[str, object]] = []
+        if isinstance(raw_images, list):
+            for raw_image in raw_images:
+                if not isinstance(raw_image, dict):
+                    continue
+                image = dict(raw_image)
+                blob_name = image.pop("blob_name", None)
+                if blob_name:
+                    image["url"] = make_signed_blob_url(
+                        settings,
+                        str(blob_name),
+                        user_delegation_key=user_delegation_key,
+                        start_time=start_time,
+                        expiry_time=expiry_time,
+                    )
+                images.append(image)
+        item["images"] = images
         items.append(item)
 
     return {
@@ -908,6 +998,10 @@ def shared_style_block(extra_css: str = "") -> str:
       letter-spacing: 0.08em;
     }
     form {
+      display: grid;
+      gap: 14px;
+    }
+    .image-fields {
       display: grid;
       gap: 14px;
     }
@@ -1246,6 +1340,8 @@ def profile_defaults_text(profile: ProfileSettings) -> str:
 
 
 def profile_mode_text(profile: ProfileSettings) -> str:
+    if len(profile.image_inputs) >= 2 and all(spec.required for spec in profile.image_inputs):
+        return "First/last-frame workflow"
     if profile.requires_image:
         return "Image-to-video only"
     if profile.supports_image:
@@ -1254,6 +1350,9 @@ def profile_mode_text(profile: ProfileSettings) -> str:
 
 
 def profile_image_help_text(profile: ProfileSettings) -> str:
+    if len(profile.image_inputs) >= 2 and all(spec.required for spec in profile.image_inputs):
+        labels = " and ".join(spec.label.lower() for spec in profile.image_inputs)
+        return f"{profile.label} requires both {labels} inputs for every job."
     if profile.requires_image:
         return f"{profile.label} requires a reference image for every job."
     if profile.supports_image:
@@ -1271,6 +1370,7 @@ def page_html(settings: AppSettings) -> str:
     workflow = html.escape(default_profile.workflow)
     compute = html.escape(settings.compute)
     environment = html.escape(default_profile.environment_id)
+    prompt_label = html.escape(default_profile.prompt_label)
     defaults = html.escape(profile_defaults_text(default_profile))
     mode_text = html.escape(profile_mode_text(default_profile))
     image_help = html.escape(profile_image_help_text(default_profile))
@@ -1283,12 +1383,16 @@ def page_html(settings: AppSettings) -> str:
         f"{html.escape(settings.profiles[key].label)}</option>"
         for key in [settings.default_profile, *[key for key in sorted(settings.profiles) if key != settings.default_profile]]
     )
-    image_label = "Reference image (required)" if default_profile.requires_image else "Reference image (optional)"
-    submit_hint = (
-        "The server uploads your reference image to workspace blob storage and returns an AML Studio link as soon as the job is created."
-        if default_profile.requires_image
-        else "If you attach a reference image, the server uploads it to workspace blob storage before creating the AML job."
-    )
+    if len(default_profile.image_inputs) >= 2:
+        submit_hint = (
+            "The server uploads both frames to workspace blob storage before creating the AzureML first/last-frame job."
+        )
+    elif default_profile.requires_image:
+        submit_hint = (
+            "The server uploads your reference image to workspace blob storage and returns an AML Studio link as soon as the job is created."
+        )
+    else:
+        submit_hint = "If you attach a reference image, the server uploads it to workspace blob storage before creating the AML job."
     return f"""<!doctype html>
 <html lang="en">
 {page_head("AzureML Video Submit")}
@@ -1296,11 +1400,11 @@ def page_html(settings: AppSettings) -> str:
   <main class="shell">
     {page_nav("submit")}
     <section class="hero">
-      <div class="hero-header">
+        <div class="hero-header">
         <div class="eyebrow">AzureML Submit Console</div>
-        <h1>Route video jobs through Wan 2.2 or LTX 2.3.</h1>
+        <h1>Submit Wan, LTX, or MiniMax H3 video jobs to AzureML.</h1>
         <p class="subtitle">
-          Switch between the WAN and LTX pipelines, submit text or image-driven runs when the selected model supports them,
+          Switch between Wan 2.2, MiniMax H3, LTX image-to-video, and LTX first/last-frame workflows, submit the inputs each model requires,
           and hand the workflow off to AzureML using your current <code>az login</code> session.
         </p>
         <p id="profile-description" class="hint">{profile_description}</p>
@@ -1328,20 +1432,17 @@ def page_html(settings: AppSettings) -> str:
           </label>
 
           <label>
-            Prompt
+            <span id="prompt-label">{prompt_label}</span>
             <textarea name="prompt" required placeholder="drone video of robot factory with human and robots assembling machines in lockstep cooperating"></textarea>
           </label>
 
-          <label>
-            <span id="image-label">{html.escape(image_label)}</span>
-            <input id="image-input" type="file" name="image" accept="image/*"{' required' if default_profile.requires_image else ''}>
-            <div id="image-note" class="hint">{image_help}</div>
-          </label>
+          <div id="image-fields" class="image-fields"></div>
+          <div id="image-note" class="hint">{image_help}</div>
 
           <div class="row">
             <label>
               Duration in seconds
-              <input id="duration-input" type="number" name="duration_seconds" min="0.5" max="30" step="0.25" value="{default_profile.duration_seconds:g}" required>
+              <input id="duration-input" type="number" name="duration_seconds" min="0.5" max="30" step="{default_profile.duration_step_seconds:g}" value="{default_profile.duration_seconds:g}" required>
             </label>
             <label>
               FPS
@@ -1380,7 +1481,7 @@ def page_html(settings: AppSettings) -> str:
           <div><strong>Display name</strong><br><span id="job-display-name"></span></div>
           <div><strong>Studio</strong><br><a id="job-url" href="#" target="_blank" rel="noreferrer">Open in AzureML Studio</a></div>
           <div><strong>Frames</strong><br><span id="job-length"></span></div>
-          <div><strong>Reference image</strong><br><span id="image-summary">No reference image uploaded.</span></div>
+          <div><strong>Images</strong><br><span id="image-summary">No images uploaded.</span></div>
         </div>
         <div id="error-box" class="error hidden"></div>
       </section>
@@ -1400,9 +1501,9 @@ def page_html(settings: AppSettings) -> str:
     const modeChipValue = document.getElementById("mode-chip-value");
     const environmentChipValue = document.getElementById("environment-chip-value");
     const modelsChipValue = document.getElementById("models-chip-value");
-    const imageLabel = document.getElementById("image-label");
-    const imageInput = document.getElementById("image-input");
+    const imageFields = document.getElementById("image-fields");
     const imageNote = document.getElementById("image-note");
+    const promptLabel = document.getElementById("prompt-label");
     const durationInput = document.getElementById("duration-input");
     const fpsInput = document.getElementById("fps-input");
     const negativeProfileLabel = document.getElementById("negative-profile-label");
@@ -1451,6 +1552,9 @@ def page_html(settings: AppSettings) -> str:
     }}
 
     function modeText(profile) {{
+      if (profile.image_inputs.length >= 2 && profile.image_inputs.every((spec) => spec.required)) {{
+        return "First/last-frame workflow";
+      }}
       if (profile.requires_image) {{
         return "Image-to-video only";
       }}
@@ -1461,6 +1565,10 @@ def page_html(settings: AppSettings) -> str:
     }}
 
     function imageHelpText(profile) {{
+      if (profile.image_inputs.length >= 2 && profile.image_inputs.every((spec) => spec.required)) {{
+        const labels = profile.image_inputs.map((spec) => spec.label.toLowerCase()).join(" and ");
+        return `${{profile.label}} requires both ${{labels}} inputs for every job.`;
+      }}
       if (profile.requires_image) {{
         return `${{profile.label}} requires a reference image for every job.`;
       }}
@@ -1471,10 +1579,31 @@ def page_html(settings: AppSettings) -> str:
     }}
 
     function submitHintText(profile) {{
+      if (profile.image_inputs.length >= 2) {{
+        return "The server uploads both frames to workspace blob storage before creating the AzureML first/last-frame job.";
+      }}
       if (profile.requires_image) {{
         return "The server uploads your reference image to workspace blob storage and returns an AML Studio link as soon as the job is created.";
       }}
       return "If you attach a reference image, the server uploads it to workspace blob storage before creating the AML job.";
+    }}
+
+    function renderImageFields(profile) {{
+      imageFields.replaceChildren();
+      for (const spec of profile.image_inputs) {{
+        const label = document.createElement("label");
+        const caption = document.createElement("span");
+        caption.textContent = `${{spec.label}}${{spec.required ? " (required)" : " (optional)"}}`;
+        const input = document.createElement("input");
+        input.type = "file";
+        input.name = spec.key;
+        input.id = `${{spec.key}}-input`;
+        input.accept = "image/*";
+        input.required = Boolean(spec.required);
+        label.appendChild(caption);
+        label.appendChild(input);
+        imageFields.appendChild(label);
+      }}
     }}
 
     function syncProfileUI(resetDuration = true) {{
@@ -1485,17 +1614,18 @@ def page_html(settings: AppSettings) -> str:
 
       selectedModel.textContent = profile.label;
       profileDescription.textContent = profile.description;
+      promptLabel.textContent = profile.prompt_label || "Prompt";
       workflowChipValue.textContent = profile.workflow;
       defaultsChipValue.textContent = defaultsText(profile);
       modeChipValue.textContent = modeText(profile);
       environmentChipValue.textContent = profile.environment_id;
       modelsChipValue.textContent = profile.models_version;
-      imageLabel.textContent = profile.requires_image ? "Reference image (required)" : "Reference image (optional)";
+      renderImageFields(profile);
       imageNote.textContent = imageHelpText(profile);
-      imageInput.required = Boolean(profile.requires_image);
       if (resetDuration) {{
         durationInput.value = formatNumber(profile.duration_seconds);
       }}
+      durationInput.step = formatNumber(profile.duration_step_seconds);
       fpsInput.value = formatNumber(profile.fps);
       negativeProfileLabel.textContent = profile.label;
       negativeDefault.textContent = profile.negative_prompt;
@@ -1528,9 +1658,10 @@ def page_html(settings: AppSettings) -> str:
       clearError();
       button.disabled = true;
       const selectedProfile = profiles[profileSelect.value];
-      const hasImage = imageInput.files && imageInput.files.length > 0;
-      statusNote.textContent = hasImage
-        ? `Uploading the reference image and creating the ${{selectedProfile.label}} AzureML job.`
+      const fileInputs = Array.from(imageFields.querySelectorAll('input[type="file"]'));
+      const uploadCount = fileInputs.filter((input) => input.files && input.files.length > 0).length;
+      statusNote.textContent = uploadCount > 0
+        ? `Uploading ${{uploadCount}} image${{uploadCount === 1 ? "" : "s"}} and creating the ${{selectedProfile.label}} AzureML job.`
         : `Creating the ${{selectedProfile.label}} AzureML job.`;
       setStatus("Submitting");
 
@@ -1555,9 +1686,11 @@ def page_html(settings: AppSettings) -> str:
         jobDisplayName.textContent = payload.job.display_name;
         jobUrl.href = payload.job.studio_url;
         jobLength.textContent = `${{payload.length}} frames at ${{payload.fps}} fps`;
-        imageSummary.textContent = payload.image
-          ? `${{payload.image.filename}} | ${{payload.image.format}} | ${{payload.image.width}}x${{payload.image.height}}`
-          : "No reference image uploaded.";
+        imageSummary.textContent = payload.images && payload.images.length
+          ? payload.images
+              .map((image) => `${{image.label}}: ${{image.filename}} | ${{image.format}} | ${{image.width}}x${{image.height}}`)
+              .join("; ")
+          : "No images uploaded.";
         setStatus(payload.job.status);
         statusNote.textContent = `${{payload.profile.label}} job created successfully. Polling AzureML for updates.`;
 
@@ -1694,19 +1827,20 @@ def videos_page_html(settings: AppSettings) -> str:
       }}
       media.appendChild(video);
 
-      if (item.input_image_url) {{
+      const previewImage = Array.isArray(item.images) && item.images.length ? item.images[0] : null;
+      if (previewImage && previewImage.url) {{
         const reference = document.createElement("a");
         reference.className = "reference-thumb";
-        reference.href = item.input_image_url;
+        reference.href = previewImage.url;
         reference.target = "_blank";
         reference.rel = "noreferrer";
-        reference.title = item.input_image_filename
-          ? `Reference image: ${{item.input_image_filename}}`
-          : "Reference image";
+        reference.title = previewImage.filename
+          ? `${{previewImage.label}}: ${{previewImage.filename}}`
+          : previewImage.label || "Input image";
 
         const img = document.createElement("img");
-        img.src = item.input_image_url;
-        img.alt = item.input_image_filename || "Reference image";
+        img.src = previewImage.url;
+        img.alt = previewImage.filename || previewImage.label || "Input image";
         reference.appendChild(img);
         media.appendChild(reference);
       }}
@@ -1760,8 +1894,12 @@ def videos_page_html(settings: AppSettings) -> str:
       if (item.studio_url) {{
         actions.appendChild(createAction("AzureML Studio", item.studio_url));
       }}
-      if (item.input_image_url) {{
-        actions.appendChild(createAction("Reference Image", item.input_image_url));
+      if (Array.isArray(item.images)) {{
+        for (const image of item.images) {{
+          if (image.url) {{
+            actions.appendChild(createAction(image.label || "Input Image", image.url));
+          }}
+        }}
       }}
 
       card.appendChild(media);
@@ -1827,19 +1965,23 @@ async def handle_submit(request: web.Request) -> web.Response:
     settings: AppSettings = request.app["settings"]
     form = await request.post()
 
-    prompt = str(form.get("prompt", "")).strip()
-    if not prompt:
-        return web.json_response({"error": "Prompt is required."}, status=400)
-
     profile_key = str(form.get("profile", settings.default_profile)).strip() or settings.default_profile
     profile = settings.profiles.get(profile_key)
     if profile is None:
         return web.json_response({"error": f"Unknown profile: {profile_key}"}, status=400)
 
-    upload = form.get("image")
-    has_upload = isinstance(upload, web.FileField) and bool(upload.filename)
-    if profile.requires_image and not has_upload:
-        return web.json_response({"error": "Reference image is required for the selected profile."}, status=400)
+    prompt = str(form.get("prompt", "")).strip()
+    if not prompt:
+        return web.json_response({"error": f"{profile.prompt_label} is required."}, status=400)
+
+    uploads: dict[str, web.FileField] = {}
+    for spec in profile.image_inputs:
+        upload = form.get(spec.key)
+        has_upload = isinstance(upload, web.FileField) and bool(upload.filename)
+        if spec.required and not has_upload:
+            return web.json_response({"error": f"{spec.label} is required for the selected profile."}, status=400)
+        if has_upload and isinstance(upload, web.FileField):
+            uploads[spec.key] = upload
 
     negative_prompt = str(form.get("negative_prompt", "")).strip() or profile.negative_prompt
     try:
@@ -1848,16 +1990,19 @@ async def handle_submit(request: web.Request) -> web.Response:
         return web.json_response({"error": "Duration must be a number."}, status=400)
     if duration_seconds <= 0:
         return web.json_response({"error": "Duration must be greater than 0 seconds."}, status=400)
+    if profile.length_mode == "seconds_plus_one":
+        duration_seconds = max(1.0, int(duration_seconds + 0.5))
 
-    image_info: dict[str, int | str] | None = None
-    blob_name: str | None = None
-    image_url: str | None = None
-    safe_name: str | None = None
+    uploaded_images: dict[str, dict[str, object]] = {}
 
     try:
-        if has_upload and isinstance(upload, web.FileField):
-            safe_name = sanitize_filename(upload.filename or "upload.png")
-            with tempfile.TemporaryDirectory(prefix=f"{profile.key}-web-upload-") as temp_dir:
+        for spec in profile.image_inputs:
+            upload = uploads.get(spec.key)
+            if upload is None:
+                continue
+
+            safe_name = sanitize_filename(upload.filename or f"{spec.key}.png")
+            with tempfile.TemporaryDirectory(prefix=f"{profile.key}-{spec.key}-upload-") as temp_dir:
                 local_path = Path(temp_dir) / safe_name
                 with local_path.open("wb") as output:
                     shutil.copyfileobj(upload.file, output)
@@ -1865,6 +2010,14 @@ async def handle_submit(request: web.Request) -> web.Response:
                 image_info = await asyncio.to_thread(validate_image, local_path)
                 blob_name = make_blob_name(settings, safe_name)
                 image_url = await asyncio.to_thread(upload_blob, local_path, blob_name, settings)
+                uploaded_images[spec.key] = {
+                    "key": spec.key,
+                    "label": spec.label,
+                    "filename": safe_name,
+                    "url": image_url,
+                    "blob_name": blob_name,
+                    **image_info,
+                }
 
         submit_args = build_submission_args(
             settings,
@@ -1872,8 +2025,7 @@ async def handle_submit(request: web.Request) -> web.Response:
             prompt=prompt,
             negative_prompt=negative_prompt,
             duration_seconds=duration_seconds,
-            image_url=image_url,
-            image_filename=safe_name,
+            uploaded_images=uploaded_images,
         )
         result = await asyncio.to_thread(submit_job, submit_args)
     except Exception as exc:
@@ -1888,15 +2040,21 @@ async def handle_submit(request: web.Request) -> web.Response:
             },
             "length": submit_args.length,
             "fps": submit_args.fps,
-            "image": (
+            "images": [
                 {
-                    "filename": safe_name,
-                    **image_info,
+                    "key": image["key"],
+                    "label": image["label"],
+                    "filename": image["filename"],
+                    "format": image["format"],
+                    "width": image["width"],
+                    "height": image["height"],
                 }
-                if image_info is not None and safe_name is not None
-                else None
-            ),
-            "blob_name": blob_name,
+                for image in uploaded_images.values()
+            ],
+            "blob_names": {
+                key: image["blob_name"]
+                for key, image in uploaded_images.items()
+            },
         }
     )
 
@@ -1959,6 +2117,7 @@ async def handle_health(request: web.Request) -> web.Response:
                     "environment_id": profile.environment_id,
                     "models_version": profile.models_version,
                     "models_path": profile.models_path,
+                    "models_asset_kind": profile.models_asset_kind,
                     "environment_version": profile.environment_version,
                     "supports_image": profile.supports_image,
                     "requires_image": profile.requires_image,
@@ -2002,6 +2161,7 @@ def main() -> int:
                     key: {
                         "workflow": profile.workflow,
                         "models_path": profile.models_path,
+                        "models_asset_kind": profile.models_asset_kind,
                         "environment_id": profile.environment_id,
                     }
                     for key, profile in settings.profiles.items()
