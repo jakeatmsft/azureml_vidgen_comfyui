@@ -1515,6 +1515,26 @@ def prepare_input_images(prompt: dict[str, Any], args: Any, input_dir: Path) -> 
         return
 
     load_image_node_ids = _sort_node_ids(_load_image_node_ids(prompt))
+    minimax_h3_nodes = [
+        node
+        for node in prompt.values()
+        if node.get("class_type") == "MiniMaxH3ImageToVideo"
+    ]
+    if minimax_h3_nodes:
+        first_frame_node_ids = {
+            str(first_frame[0])
+            for node in minimax_h3_nodes
+            if isinstance((first_frame := node.get("inputs", {}).get("first_frame")), list)
+            and len(first_frame) == 2
+            and isinstance(prompt.get(str(first_frame[0])), dict)
+            and prompt[str(first_frame[0])].get("class_type") == "LoadImage"
+        }
+        if not first_frame_node_ids:
+            raise ValueError(
+                "--input-image-url was provided but the MiniMax H3 first_frame input "
+                "is not connected to a LoadImage node."
+            )
+        load_image_node_ids = _sort_node_ids(first_frame_node_ids)
     if not load_image_node_ids:
         raise ValueError("--input-image-url was provided but the workflow does not contain a LoadImage node.")
     target_filename = _target_filename_for_nodes(

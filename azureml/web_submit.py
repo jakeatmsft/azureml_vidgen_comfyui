@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import html
@@ -33,6 +34,7 @@ try:
         duration_seconds_to_length,
         get_profile,
     )
+    from . import workflow_utils
 except ImportError:
     from credential import build_credential
     import register_and_submit as aml_submit
@@ -43,14 +45,30 @@ except ImportError:
         duration_seconds_to_length,
         get_profile,
     )
+    import workflow_utils
 
 
-GALLERY_LIMIT = 12
-GALLERY_SCAN_LIMIT = 40
+GALLERY_LIMIT = 50
+GALLERY_SCAN_LIMIT = 200
 GALLERY_PAYLOAD_CACHE_SECONDS = 60
 GALLERY_SOURCE_CACHE_SECONDS = 15 * 60
 VIDEO_SUFFIXES = (".mp4", ".webm", ".mov", ".mkv")
 POSTER_SUFFIXES = (".webp", ".png", ".jpg", ".jpeg")
+MINIMAX_H3_PROFILE_KEY = "minimax_h3"
+MINIMAX_H3_COMFY_REVISION = "95d755cd8107a72258d452b5d3657273d571f07d"
+MINIMAX_H3_MODEL_REPO = "Comfy-Org/MiniMax-H3"
+MINIMAX_H3_MODEL_FILES = (
+    "diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors",
+    "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+    "vae/minimax_h3_video_vae_fp16.safetensors",
+    "vae/minimax_h3_audio_vae_fp32.safetensors",
+)
+MINIMAX_H3_LAUNCHER = (
+    'import runpy,sys; '
+    'from pathlib import Path; '
+    'sys.argv.extend(["--lowvram","--disable-smart-memory","--reserve-vram","2"]); '
+    'runpy.run_path(str(Path(__file__).with_name("comfy_main.py")),run_name="__main__")'
+)
 
 
 @dataclass(frozen=True)
@@ -101,7 +119,13 @@ class AppSettings:
     code_version: str
     storage_account: str
     storage_container: str
+    upload_storage_account: str
+    upload_storage_container: str
     upload_prefix: str
+    gallery_storage_account: str
+    gallery_storage_container: str
+    gallery_output_datastore: str | None
+    gallery_output_prefix: str
     default_profile: str
     gallery_profile: str
     profiles: dict[str, ProfileSettings]
@@ -138,7 +162,33 @@ def parse_args() -> argparse.Namespace:
         "--storage-container",
         default="azureml-blobstore-a2f597f4-1a31-4e25-9c39-aa7e2d3b6df0",
     )
+    parser.add_argument(
+        "--upload-storage-account",
+        default=None,
+        help="Storage account for uploaded input images. Defaults to --storage-account.",
+    )
+    parser.add_argument(
+        "--upload-storage-container",
+        default=None,
+        help="Blob container for uploaded input images. Defaults to --storage-container.",
+    )
     parser.add_argument("--upload-prefix", default=None)
+    parser.add_argument(
+        "--gallery-storage-account",
+        default=None,
+        help="Storage account containing gallery videos. Defaults to --storage-account.",
+    )
+    parser.add_argument(
+        "--gallery-storage-container",
+        default=None,
+        help="Blob container containing gallery videos. Defaults to --storage-container.",
+    )
+    parser.add_argument(
+        "--gallery-output-datastore",
+        default=None,
+        help="AzureML datastore where new web jobs write generated video output.",
+    )
+    parser.add_argument("--gallery-output-prefix", default="video-library")
     parser.add_argument("--width", type=int, default=None)
     parser.add_argument("--height", type=int, default=None)
     parser.add_argument("--fps", type=float, default=None)
@@ -306,7 +356,13 @@ def resolve_settings(args: argparse.Namespace) -> AppSettings:
         code_version=code_version,
         storage_account=args.storage_account,
         storage_container=args.storage_container,
+        upload_storage_account=args.upload_storage_account or args.storage_account,
+        upload_storage_container=args.upload_storage_container or args.storage_container,
         upload_prefix=upload_prefix,
+        gallery_storage_account=args.gallery_storage_account or args.storage_account,
+        gallery_storage_container=args.gallery_storage_container or args.storage_container,
+        gallery_output_datastore=args.gallery_output_datastore,
+        gallery_output_prefix=args.gallery_output_prefix.strip("/"),
         default_profile=args.default_profile,
         gallery_profile=args.gallery_profile,
         profiles=profiles,
@@ -345,9 +401,12 @@ def validate_image(path: Path) -> dict[str, int | str]:
 
 
 def upload_blob(local_path: Path, blob_name: str, settings: AppSettings) -> str:
-    blob_service = make_blob_service_client(settings)
+    blob_service = make_blob_service_client(
+        settings,
+        account_name=settings.upload_storage_account,
+    )
     blob_client = blob_service.get_blob_client(
-        container=settings.storage_container,
+        container=settings.upload_storage_container,
         blob=blob_name,
     )
     with local_path.open("rb") as handle:
@@ -362,6 +421,8 @@ def upload_blob(local_path: Path, blob_name: str, settings: AppSettings) -> str:
         user_delegation_key=user_delegation_key,
         start_time=start_time,
         expiry_time=expiry_time,
+        account_name=settings.upload_storage_account,
+        container_name=settings.upload_storage_container,
     )
 
 
@@ -381,6 +442,13 @@ def build_submission_args(
     duration_seconds: float,
     uploaded_images: dict[str, dict[str, object]],
 ) -> argparse.Namespace:
+    version = utc_version()
+    generated_output_path = None
+    if settings.gallery_output_datastore:
+        generated_output_path = (
+            f"azureml://datastores/{settings.gallery_output_datastore}/paths/"
+            f"{settings.gallery_output_prefix}/{version}/"
+        )
     submit_args = argparse.Namespace(
         subscription_id=settings.subscription_id,
         resource_group=settings.resource_group,
@@ -389,7 +457,8 @@ def build_submission_args(
         profile=profile.key,
         environment_name=profile.environment_name,
         models_name=profile.models_name,
-        version=utc_version(),
+        version=version,
+        generated_output_path=generated_output_path,
         code_path=settings.code_path,
         models_path=profile.models_path,
         models_asset_kind=profile.models_asset_kind,
@@ -432,7 +501,126 @@ def build_submission_args(
     return submit_args
 
 
+def build_minimax_h3_job(submit_args: argparse.Namespace):
+    """Build the web portal's proven MiniMax H3 bootstrap job.
+
+    The workspace does not currently have dedicated MiniMax environment and
+    model assets. This path uses the validated base runtime, checks out the
+    tested upstream ComfyUI revision, and downloads the exact four-file H3
+    bundle onto node-local storage before generation.
+    """
+    root = Path(__file__).resolve().parents[1]
+    workflow_path = root / submit_args.workflow
+    workflow_payload = workflow_utils.load_workflow_payload(workflow_path)
+    workflow_utils.patch_prompt(workflow_payload, submit_args)
+    workflow_b64 = base64.b64encode(
+        (json.dumps(workflow_payload, indent=2) + "\n").encode("utf-8")
+    ).decode("ascii")
+    launcher_b64 = base64.b64encode(MINIMAX_H3_LAUNCHER.encode("utf-8")).decode("ascii")
+    model_files = " ".join(MINIMAX_H3_MODEL_FILES)
+    work_suffix = re.sub(r"[^A-Za-z0-9._-]+", "-", str(submit_args.version)).strip(".-")
+    work_suffix = work_suffix or uuid.uuid4().hex[:12]
+
+    command_text = f'''set -euo pipefail
+H3_NODE_ROOT="${{AZ_BATCH_NODE_ROOT_DIR:-/mnt}}"
+H3_WORK_DIR="$H3_NODE_ROOT/minimax-h3-{work_suffix}"
+H3_PROJECT_DIR="$H3_WORK_DIR/project"
+mkdir -p "$H3_PROJECT_DIR" "$H3_WORK_DIR/models" "$H3_NODE_ROOT/.comfyui-tmp"
+cp -a "${{{{inputs.repo}}}}/azureml" "$H3_PROJECT_DIR/"
+git init -q "$H3_PROJECT_DIR/src"
+git -C "$H3_PROJECT_DIR/src" remote add origin https://github.com/Comfy-Org/ComfyUI.git
+git -C "$H3_PROJECT_DIR/src" fetch --depth=1 origin {MINIMAX_H3_COMFY_REVISION}
+git -C "$H3_PROJECT_DIR/src" checkout -q FETCH_HEAD
+python -m pip install --no-cache-dir --upgrade comfy-kitchen==0.2.31 comfyui-frontend-package==1.51.9 comfyui-embedded-docs==0.5.10 comfy-aimdo==0.4.15 'av>=17.0.0' huggingface_hub hf-xet
+HF_HOME="$H3_WORK_DIR/hf-cache" hf download {MINIMAX_H3_MODEL_REPO} {model_files} --local-dir "$H3_WORK_DIR/models" --max-workers 4
+mv "$H3_PROJECT_DIR/src/main.py" "$H3_PROJECT_DIR/src/comfy_main.py"
+python -c "import base64,pathlib; pathlib.Path('$H3_PROJECT_DIR/src/main.py').write_bytes(base64.b64decode('{launcher_b64}'))"
+mkdir -p "$H3_PROJECT_DIR/azureml/workflows"
+python -c "import base64,pathlib; pathlib.Path('$H3_PROJECT_DIR/azureml/workflows/image_to_video_minimax_h3_api.json').write_bytes(base64.b64decode('{workflow_b64}'))"
+TMPDIR="$H3_NODE_ROOT/.comfyui-tmp" python "$H3_PROJECT_DIR/azureml/run_workflow_job.py" \
+  --workflow "$H3_PROJECT_DIR/azureml/workflows/image_to_video_minimax_h3_api.json" \
+  --models-dir "$H3_WORK_DIR/models" \
+  --output-dir "${{{{outputs.generated}}}}" \
+  --positive-prompt "${{{{inputs.positive_prompt}}}}" \
+  --seed "${{{{inputs.seed}}}}" \
+  --steps "${{{{inputs.steps}}}}" \
+  --sampler-name "${{{{inputs.sampler_name}}}}" \
+  --scheduler "${{{{inputs.scheduler}}}}" \
+  --denoise "${{{{inputs.denoise}}}}" \
+  --width "${{{{inputs.width}}}}" \
+  --height "${{{{inputs.height}}}}" \
+  --duration-seconds "${{{{inputs.duration_seconds}}}}" \
+  --length "${{{{inputs.length}}}}" \
+  --batch-size "${{{{inputs.batch_size}}}}" \
+  --fps "${{{{inputs.fps}}}}" \
+  --filename-prefix "${{{{inputs.filename_prefix}}}}" \
+  --input-image-url "${{{{inputs.input_image_url}}}}" \
+  --input-image-filename "${{{{inputs.input_image_filename}}}}" \
+  --startup-timeout 1800 \
+  --run-timeout 14400
+'''
+
+    metadata_inputs = {
+        "positive_prompt": submit_args.positive_prompt,
+        "seed": submit_args.seed,
+        "steps": submit_args.steps,
+        "sampler_name": submit_args.sampler_name,
+        "scheduler": submit_args.scheduler,
+        "denoise": submit_args.denoise,
+        "width": submit_args.width,
+        "height": submit_args.height,
+        "duration_seconds": submit_args.duration_seconds,
+        "length": submit_args.length,
+        "batch_size": submit_args.batch_size,
+        "fps": submit_args.fps,
+        "filename_prefix": submit_args.filename_prefix,
+    }
+    inputs = {
+        "repo": aml_submit.Input(type="uri_folder", path=submit_args.code_path, mode="ro_mount"),
+        "input_image_url": submit_args.input_image_url,
+        "input_image_filename": submit_args.input_image_filename,
+        **{key: value for key, value in metadata_inputs.items() if value is not None},
+    }
+    generated_output_kwargs = {"type": "uri_folder", "mode": "rw_mount"}
+    generated_output_path = getattr(submit_args, "generated_output_path", None)
+    if generated_output_path:
+        generated_output_kwargs["path"] = generated_output_path
+
+    return aml_submit.command(
+        command=command_text,
+        inputs=inputs,
+        outputs={"generated": aml_submit.Output(**generated_output_kwargs)},
+        environment=submit_args.environment_id,
+        compute=submit_args.compute,
+        experiment_name="comfyui-minimax-h3",
+        display_name=f"comfyui-minimax-h3-video-{submit_args.version}",
+        tags={
+            "profile": MINIMAX_H3_PROFILE_KEY,
+            "bootstrap": f"upstream-comfyui-{MINIMAX_H3_COMFY_REVISION[:8]}",
+            "models": "huggingface-job-local",
+        },
+    )
+
+
+def submit_minimax_h3_job(submit_args: argparse.Namespace) -> dict[str, object]:
+    client = aml_submit.ml_client(submit_args)
+    created_job = client.jobs.create_or_update(build_minimax_h3_job(submit_args))
+    return {
+        "profile": MINIMAX_H3_PROFILE_KEY,
+        "environment": {"id": submit_args.environment_id},
+        "models": {"source": MINIMAX_H3_MODEL_REPO, "files": list(MINIMAX_H3_MODEL_FILES)},
+        "job": {
+            "name": created_job.name,
+            "display_name": created_job.display_name,
+            "status": created_job.status,
+            "studio_url": created_job.studio_url,
+        },
+    }
+
+
 def submit_job(submit_args: argparse.Namespace) -> dict[str, object]:
+    if submit_args.profile == MINIMAX_H3_PROFILE_KEY:
+        return submit_minimax_h3_job(submit_args)
     _, _, result = aml_submit.create_job_submission(submit_args)
     return result
 
@@ -458,9 +646,14 @@ def fetch_job(job_name: str, settings: AppSettings) -> dict[str, str | None]:
     }
 
 
-def make_blob_service_client(settings: AppSettings) -> BlobServiceClient:
+def make_blob_service_client(
+    settings: AppSettings,
+    *,
+    account_name: str | None = None,
+) -> BlobServiceClient:
+    resolved_account_name = account_name or settings.storage_account
     return BlobServiceClient(
-        account_url=f"https://{settings.storage_account}.blob.core.windows.net",
+        account_url=f"https://{resolved_account_name}.blob.core.windows.net",
         credential=build_credential(),
     )
 
@@ -491,6 +684,24 @@ def gallery_output_prefix(job_name: str) -> str:
     return f"azureml/{job_name}/generated/"
 
 
+def gallery_job_output_prefix(job: object) -> str:
+    outputs = getattr(job, "outputs", None) or {}
+    generated = outputs.get("generated") if isinstance(outputs, dict) else None
+    output_path = (
+        generated.get("path")
+        if isinstance(generated, dict)
+        else getattr(generated, "path", None)
+    )
+    if output_path:
+        marker = "/paths/"
+        path_text = unquote(str(output_path))
+        if marker in path_text:
+            relative = path_text.split(marker, 1)[1].strip("/")
+            if relative:
+                return f"{relative}/"
+    return gallery_output_prefix(str(getattr(job, "name", "")))
+
+
 def gallery_experiment_name(job: object) -> str:
     return str(getattr(job, "experiment_name", "") or "")
 
@@ -507,8 +718,12 @@ def gallery_profile_for_job(job: object, settings: AppSettings) -> ProfileSettin
     return None
 
 
-def gallery_relative_output_path(job_name: str, blob_name: str) -> str:
-    prefix = gallery_output_prefix(job_name)
+def gallery_relative_output_path(
+    job_name: str,
+    blob_name: str,
+    output_prefix: str | None = None,
+) -> str:
+    prefix = output_prefix or gallery_output_prefix(job_name)
     if blob_name.startswith(prefix):
         return blob_name.removeprefix(prefix)
     return blob_name
@@ -561,20 +776,31 @@ def gallery_input_images(
         image_url = gallery_input_value(job, f"{spec.key}_url")
         if not image_url:
             continue
+        blob_account, blob_container, blob_name = blob_location_from_url(image_url)
+        known_accounts = {
+            settings.upload_storage_account,
+            settings.gallery_storage_account,
+        }
         images.append(
             {
                 "key": spec.key,
                 "label": spec.label,
                 "filename": gallery_input_value(job, f"{spec.key}_filename"),
-                "blob_name": blob_name_from_url(image_url, settings.storage_container),
+                "blob_name": blob_name if blob_account in known_accounts else None,
+                "blob_account": blob_account if blob_account in known_accounts else None,
+                "blob_container": blob_container if blob_account in known_accounts else None,
                 "url": image_url,
             }
         )
     return images
 
 
-def gallery_output_layout(job_name: str, blob_name: str) -> str:
-    relative = gallery_relative_output_path(job_name, blob_name).lower()
+def gallery_output_layout(
+    job_name: str,
+    blob_name: str,
+    output_prefix: str | None = None,
+) -> str:
+    relative = gallery_relative_output_path(job_name, blob_name, output_prefix).lower()
     if relative.startswith("video/"):
         return "LTX nested output"
     if "/" not in relative:
@@ -582,7 +808,11 @@ def gallery_output_layout(job_name: str, blob_name: str) -> str:
     return "Nested generated output"
 
 
-def pick_gallery_video_blob(blobs: list[object], job_name: str) -> object | None:
+def pick_gallery_video_blob(
+    blobs: list[object],
+    job_name: str,
+    output_prefix: str | None = None,
+) -> object | None:
     candidates = [
         blob
         for blob in blobs
@@ -592,7 +822,11 @@ def pick_gallery_video_blob(blobs: list[object], job_name: str) -> object | None
         return None
 
     def sort_key(blob: object) -> tuple[int, int, int, str]:
-        relative = gallery_relative_output_path(job_name, str(getattr(blob, "name", ""))).lower()
+        relative = gallery_relative_output_path(
+            job_name,
+            str(getattr(blob, "name", "")),
+            output_prefix,
+        ).lower()
         path = PurePosixPath(relative)
         if relative.startswith("video/"):
             layout_rank = 0
@@ -606,7 +840,12 @@ def pick_gallery_video_blob(blobs: list[object], job_name: str) -> object | None
     return min(candidates, key=sort_key)
 
 
-def pick_gallery_poster_blob(blobs: list[object], job_name: str, video_blob: object | None) -> object | None:
+def pick_gallery_poster_blob(
+    blobs: list[object],
+    job_name: str,
+    video_blob: object | None,
+    output_prefix: str | None = None,
+) -> object | None:
     candidates = [
         blob
         for blob in blobs
@@ -617,11 +856,19 @@ def pick_gallery_poster_blob(blobs: list[object], job_name: str, video_blob: obj
 
     video_parent = None
     if video_blob is not None:
-        video_relative = gallery_relative_output_path(job_name, str(getattr(video_blob, "name", ""))).lower()
+        video_relative = gallery_relative_output_path(
+            job_name,
+            str(getattr(video_blob, "name", "")),
+            output_prefix,
+        ).lower()
         video_parent = PurePosixPath(video_relative).parent
 
     def sort_key(blob: object) -> tuple[int, int, int, str]:
-        relative = gallery_relative_output_path(job_name, str(getattr(blob, "name", ""))).lower()
+        relative = gallery_relative_output_path(
+            job_name,
+            str(getattr(blob, "name", "")),
+            output_prefix,
+        ).lower()
         path = PurePosixPath(relative)
         if relative.startswith("video/"):
             layout_rank = 0
@@ -647,6 +894,20 @@ def blob_name_from_url(url: str | None, container_name: str) -> str | None:
     return blob_name or None
 
 
+def blob_location_from_url(url: str | None) -> tuple[str | None, str | None, str | None]:
+    if not url:
+        return None, None, None
+    parsed = urlparse(url)
+    host_suffix = ".blob.core.windows.net"
+    if not parsed.hostname or not parsed.hostname.endswith(host_suffix):
+        return None, None, None
+    account_name = parsed.hostname.removesuffix(host_suffix)
+    path_parts = unquote(parsed.path.lstrip("/")).split("/", 1)
+    if len(path_parts) != 2 or not all(path_parts):
+        return None, None, None
+    return account_name, path_parts[0], path_parts[1]
+
+
 def make_signed_blob_url(
     settings: AppSettings,
     blob_name: str,
@@ -654,10 +915,14 @@ def make_signed_blob_url(
     user_delegation_key: object,
     start_time: datetime,
     expiry_time: datetime,
+    account_name: str | None = None,
+    container_name: str | None = None,
 ) -> str:
+    resolved_account_name = account_name or settings.storage_account
+    resolved_container_name = container_name or settings.storage_container
     sas = generate_blob_sas(
-        account_name=settings.storage_account,
-        container_name=settings.storage_container,
+        account_name=resolved_account_name,
+        container_name=resolved_container_name,
         blob_name=blob_name,
         user_delegation_key=user_delegation_key,
         permission=BlobSasPermissions(read=True),
@@ -666,15 +931,18 @@ def make_signed_blob_url(
         protocol="https",
     )
     return (
-        f"https://{settings.storage_account}.blob.core.windows.net/"
-        f"{settings.storage_container}/{blob_name}?{sas}"
+        f"https://{resolved_account_name}.blob.core.windows.net/"
+        f"{resolved_container_name}/{blob_name}?{sas}"
     )
 
 
 def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
     client = workspace_ml_client(settings)
-    blob_service = make_blob_service_client(settings)
-    container_client = blob_service.get_container_client(settings.storage_container)
+    blob_service = make_blob_service_client(
+        settings,
+        account_name=settings.gallery_storage_account,
+    )
+    container_client = blob_service.get_container_client(settings.gallery_storage_container)
 
     items: list[dict[str, object]] = []
     scanned_jobs = 0
@@ -689,14 +957,15 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
             continue
 
         profile = gallery_profile_for_job(job, settings)
+        output_prefix = gallery_job_output_prefix(job)
         blobs = sorted(
-            container_client.list_blobs(name_starts_with=gallery_output_prefix(job.name)),
+            container_client.list_blobs(name_starts_with=output_prefix),
             key=lambda blob: str(getattr(blob, "name", "")),
         )
-        video_blob = pick_gallery_video_blob(blobs, job.name)
+        video_blob = pick_gallery_video_blob(blobs, job.name, output_prefix)
         if video_blob is None:
             continue
-        poster_blob = pick_gallery_poster_blob(blobs, job.name, video_blob)
+        poster_blob = pick_gallery_poster_blob(blobs, job.name, video_blob, output_prefix)
 
         images = gallery_input_images(job, settings, profile)
         fps = maybe_float(gallery_input_value(job, "fps"))
@@ -731,7 +1000,7 @@ def build_gallery_source_payload(settings: AppSettings) -> dict[str, object]:
             "studio_url": gallery_studio_url(job),
             "video_blob_name": video_blob_name,
             "video_filename": Path(video_blob_name).name,
-            "output_layout": gallery_output_layout(job.name, video_blob_name),
+            "output_layout": gallery_output_layout(job.name, video_blob_name, output_prefix),
             "video_size_mb": round(video_size / (1024 * 1024), 2) if isinstance(video_size, int | float) else None,
             "poster_blob_name": str(getattr(poster_blob, "name", "")) if poster_blob is not None else None,
             "images": images,
@@ -766,10 +1035,25 @@ def build_gallery_payload(
             "scanned_jobs": int(source_payload.get("scanned_jobs", 0) or 0),
         }
 
-    blob_service = make_blob_service_client(settings)
     start_time = datetime.now(timezone.utc) - timedelta(minutes=5)
     expiry_time = datetime.now(timezone.utc) + timedelta(hours=settings.sas_ttl_hours)
-    user_delegation_key = blob_service.get_user_delegation_key(start_time, expiry_time)
+    delegation_keys: dict[str, object] = {}
+
+    def signed_url(account_name: str, container_name: str, blob_name: str) -> str:
+        user_delegation_key = delegation_keys.get(account_name)
+        if user_delegation_key is None:
+            blob_service = make_blob_service_client(settings, account_name=account_name)
+            user_delegation_key = blob_service.get_user_delegation_key(start_time, expiry_time)
+            delegation_keys[account_name] = user_delegation_key
+        return make_signed_blob_url(
+            settings,
+            blob_name,
+            user_delegation_key=user_delegation_key,
+            start_time=start_time,
+            expiry_time=expiry_time,
+            account_name=account_name,
+            container_name=container_name,
+        )
 
     items: list[dict[str, object]] = []
     for raw_item in raw_items:
@@ -783,20 +1067,16 @@ def build_gallery_payload(
         if not video_blob_name:
             continue
 
-        item["video_url"] = make_signed_blob_url(
-            settings,
+        item["video_url"] = signed_url(
+            settings.gallery_storage_account,
+            settings.gallery_storage_container,
             video_blob_name,
-            user_delegation_key=user_delegation_key,
-            start_time=start_time,
-            expiry_time=expiry_time,
         )
         item["poster_url"] = (
-            make_signed_blob_url(
-                settings,
+            signed_url(
+                settings.gallery_storage_account,
+                settings.gallery_storage_container,
                 str(poster_blob_name),
-                user_delegation_key=user_delegation_key,
-                start_time=start_time,
-                expiry_time=expiry_time,
             )
             if poster_blob_name
             else None
@@ -808,13 +1088,13 @@ def build_gallery_payload(
                     continue
                 image = dict(raw_image)
                 blob_name = image.pop("blob_name", None)
-                if blob_name:
-                    image["url"] = make_signed_blob_url(
-                        settings,
+                blob_account = image.pop("blob_account", None)
+                blob_container = image.pop("blob_container", None)
+                if blob_name and blob_account and blob_container:
+                    image["url"] = signed_url(
+                        str(blob_account),
+                        str(blob_container),
                         str(blob_name),
-                        user_delegation_key=user_delegation_key,
-                        start_time=start_time,
-                        expiry_time=expiry_time,
                     )
                 images.append(image)
         item["images"] = images
@@ -1410,7 +1690,7 @@ def page_html(settings: AppSettings) -> str:
         <p id="profile-description" class="hint">{profile_description}</p>
       </div>
       <div class="meta">
-        <div class="chip"><span>Selected Model</span><strong id="selected-model">{html.escape(default_profile.label)}</strong></div>
+        <div class="chip"><span>Selected Job Type</span><strong id="selected-model">{html.escape(default_profile.label)}</strong></div>
         <div class="chip"><span>Workflow</span><code id="workflow-chip-value">{workflow}</code></div>
         <div class="chip"><span>Profile Defaults</span><span id="defaults-chip-value">{defaults}</span></div>
         <div class="chip"><span>Run Mode</span><span id="mode-chip-value">{mode_text}</span></div>
@@ -1425,7 +1705,7 @@ def page_html(settings: AppSettings) -> str:
       <section class="panel">
         <form id="submit-form">
           <label>
-            Model
+            Job type
             <select id="profile-select" name="profile">
               {profile_options}
             </select>
@@ -1722,7 +2002,10 @@ def videos_page_html(settings: AppSettings) -> str:
     configured_models = ", ".join(profile.label for profile in settings.profiles.values())
     models_label = html.escape(configured_models)
     signed_ttl = html.escape(f"{settings.sas_ttl_hours}h signed asset links")
-    output_root = html.escape("workspaceblobstore/azureml/<job>/generated")
+    output_root = html.escape(
+        f"{settings.gallery_storage_account}/{settings.gallery_storage_container}/"
+        f"{settings.gallery_output_prefix}"
+    )
     return f"""<!doctype html>
 <html lang="en">
 {page_head("ComfyUI Video Library", extra_css=gallery_extra_css())}
@@ -1735,7 +2018,7 @@ def videos_page_html(settings: AppSettings) -> str:
         <h1>Browse completed ComfyUI video runs.</h1>
         <p class="subtitle">
           This page pulls recent completed jobs from every <code>comfyui-*</code> experiment and streams their generated
-          videos directly from workspace blob storage. WAN runs usually write video files directly under
+          videos from the dedicated web gallery store. WAN runs usually write video files directly under
           <code>generated/</code>, while LTX writes them under <code>generated/video/</code>; the gallery resolves both layouts.
         </p>
       </div>
@@ -1914,7 +2197,7 @@ def videos_page_html(settings: AppSettings) -> str:
       refreshButton.disabled = true;
       galleryEmpty.classList.add("hidden");
       galleryStatus.textContent = forceRefresh
-        ? "Refreshing the video library from AzureML and blob storage."
+        ? "Refreshing the video library from AzureML and gallery storage."
         : "Loading recent videos from AzureML.";
 
       try {{
@@ -2110,6 +2393,11 @@ async def handle_health(request: web.Request) -> web.Response:
             "code_version": settings.code_version,
             "default_profile": settings.default_profile,
             "gallery_profile": settings.gallery_profile,
+            "gallery_storage_account": settings.gallery_storage_account,
+            "gallery_storage_container": settings.gallery_storage_container,
+            "gallery_output_datastore": settings.gallery_output_datastore,
+            "upload_storage_account": settings.upload_storage_account,
+            "upload_storage_container": settings.upload_storage_container,
             "profiles": {
                 key: {
                     "label": profile.label,

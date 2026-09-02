@@ -212,7 +212,10 @@ MINIMAX_H3_PROFILE = WorkflowProfile(
     batch_size=1,
     filename_prefix="video/MiniMax_H3",
     duration_seconds=2.0,
-    duration_step_seconds=17.0 / 24.0,
+    # The backend snaps the requested duration to H3's 17k+5 frame grid. Keep
+    # the web control human-friendly so values such as exactly 10 seconds are
+    # valid HTML number inputs instead of exposing the model's frame quantum.
+    duration_step_seconds=0.5,
     negative_prompt="",
     length_mode="minimax_h3",
     frame_quantum=17,

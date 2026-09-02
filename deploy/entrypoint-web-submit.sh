@@ -40,6 +40,12 @@ append_arg WEB_SUBMIT_MODELS_VERSION --models-version
 append_arg WEB_SUBMIT_REMOTE_ROOT --remote-root
 append_arg WEB_SUBMIT_STORAGE_ACCOUNT --storage-account
 append_arg WEB_SUBMIT_STORAGE_CONTAINER --storage-container
+append_arg WEB_SUBMIT_UPLOAD_STORAGE_ACCOUNT --upload-storage-account
+append_arg WEB_SUBMIT_UPLOAD_STORAGE_CONTAINER --upload-storage-container
+append_arg WEB_SUBMIT_GALLERY_STORAGE_ACCOUNT --gallery-storage-account
+append_arg WEB_SUBMIT_GALLERY_STORAGE_CONTAINER --gallery-storage-container
+append_arg WEB_SUBMIT_GALLERY_OUTPUT_DATASTORE --gallery-output-datastore
+append_arg WEB_SUBMIT_GALLERY_OUTPUT_PREFIX --gallery-output-prefix
 append_arg WEB_SUBMIT_UPLOAD_PREFIX --upload-prefix
 append_arg WEB_SUBMIT_WIDTH --width
 append_arg WEB_SUBMIT_HEIGHT --height

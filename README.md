@@ -51,6 +51,7 @@ The repo now ships four submission profiles:
   - Defaults: `736x416`, `24 fps`, 56 frames, required first frame, native stereo audio
   - AzureML environment name: `comfyui-minimax-h3-cu128`
   - Starts ComfyUI with low-VRAM mode, aggressive model offload, and 2 GiB reserved VRAM
+  - Deployment guide: [`docs/minimax-h3.md`](docs/minimax-h3.md)
 
 `python azureml/web_submit.py` exposes all four profiles and the video gallery defaults to completed LTX jobs.
 
@@ -139,6 +140,8 @@ python azureml/context/download_model_manifest.py \
 ```
 
 This installs the diffusion model under `diffusion_models/`, the NVFP4 Qwen3-VL encoder under `text_encoders/`, and the video/audio VAEs under `vae/`. The files total about 42 GB, so keep them in a mounted, profile-specific AzureML model asset rather than the code snapshot.
+
+For the verified AzureML topology, exact filenames, submission command, output download instructions, and private-network troubleshooting, see [`docs/minimax-h3.md`](docs/minimax-h3.md). Use the VNet-attached `wannd40spotpe` compute target for MiniMax jobs; the legacy `wannd40spot` cluster is not attached to the workspace/storage private-endpoint network.
 
 ## AzureML Model Layout
 

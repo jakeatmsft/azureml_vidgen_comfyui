@@ -403,12 +403,15 @@ def build_job(
     if profile.enable_custom_nodes:
         runner_command += " --enable-custom-nodes"
 
+    generated_output_kwargs = {"type": "uri_folder", "mode": "rw_mount"}
+    generated_output_path = getattr(args, "generated_output_path", None)
+    if generated_output_path:
+        generated_output_kwargs["path"] = generated_output_path
+
     command_kwargs = {
         "command": runner_command,
         "inputs": inputs,
-        "outputs": {
-            "generated": Output(type="uri_folder", mode="rw_mount"),
-        },
+        "outputs": {"generated": Output(**generated_output_kwargs)},
         "environment": environment_ref,
         "compute": args.compute,
         "experiment_name": profile.experiment_name,

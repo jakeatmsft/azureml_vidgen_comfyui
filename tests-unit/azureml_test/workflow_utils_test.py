@@ -62,6 +62,57 @@ def test_minimax_h3_duration_snaps_to_supported_frame_grid() -> None:
 
     assert workflow_profiles.duration_seconds_to_length(profile, 2.0) == 56
     assert workflow_profiles.duration_seconds_to_length(profile, 5.0) == 124
+    assert workflow_profiles.duration_seconds_to_length(profile, 10.0) == 243
+    assert profile.duration_step_seconds == 0.5
+
+
+def test_prepare_minimax_h3_input_image_updates_connected_first_frame(monkeypatch, tmp_path: Path) -> None:
+    downloads: list[tuple[str, Path]] = []
+    monkeypatch.setattr(
+        workflow_utils,
+        "download_file",
+        lambda url, destination: downloads.append((url, destination)),
+    )
+    prompt = workflow_utils.load_workflow_payload(
+        Path("azureml/workflows/image_to_video_minimax_h3_api.json")
+    )
+    args = SimpleNamespace(
+        input_image_url="https://example.invalid/uploaded-photo.png",
+        input_image_filename="uploaded-photo.png",
+        start_image_url=None,
+        end_image_url=None,
+    )
+
+    workflow_utils.prepare_input_images(prompt, args, tmp_path)
+
+    assert prompt["6"]["inputs"]["first_frame"] == ["1", 0]
+    assert prompt["1"]["inputs"]["image"] == "uploaded-photo.png"
+    assert downloads == [
+        (
+            "https://example.invalid/uploaded-photo.png",
+            tmp_path / "uploaded-photo.png",
+        )
+    ]
+
+
+def test_prepare_minimax_h3_input_image_rejects_disconnected_first_frame(tmp_path: Path) -> None:
+    prompt = workflow_utils.load_workflow_payload(
+        Path("azureml/workflows/image_to_video_minimax_h3_api.json")
+    )
+    prompt["6"]["inputs"].pop("first_frame")
+    args = SimpleNamespace(
+        input_image_url="https://example.invalid/uploaded-photo.png",
+        input_image_filename="uploaded-photo.png",
+        start_image_url=None,
+        end_image_url=None,
+    )
+
+    try:
+        workflow_utils.prepare_input_images(prompt, args, tmp_path)
+    except ValueError as exc:
+        assert "MiniMax H3 first_frame input" in str(exc)
+    else:
+        raise AssertionError("Expected a disconnected MiniMax H3 first frame to be rejected")
 
 
 def test_minimax_h3_manifest_matches_workflow_model_references() -> None:

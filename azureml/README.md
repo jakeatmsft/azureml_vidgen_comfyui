@@ -29,7 +29,7 @@ The Python helpers use `DefaultAzureCredential`. Local development typically wor
 ## Defaults
 
 ```bash
-export AZUREML_COMPUTE=<your-azureml-compute-name>
+export AZUREML_COMPUTE=wannd40spotpe
 export ACCOUNT=sc1mlworkspace1687429816
 export CONTAINER=azureml-blobstore-a2f597f4-1a31-4e25-9c39-aa7e2d3b6df0
 export REMOTE_ROOT=codex/comfyui
@@ -177,6 +177,27 @@ python azureml/context/download_model_manifest.py \
 
 The `minimax_h3` profile defaults to a minimal mounted `custom_model` asset and launches ComfyUI with `--lowvram --disable-smart-memory --reserve-vram 2`. It also defaults to 736x416, 56 frames at 24 fps, and one batch to leave activation headroom on AzureML GPUs.
 
+The four workflow files are:
+
+- `diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors`
+- `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`
+- `vae/minimax_h3_video_vae_fp16.safetensors`
+- `vae/minimax_h3_audio_vae_fp32.safetensors`
+
+See [`../docs/minimax-h3.md`](../docs/minimax-h3.md) for the complete model, private-network, and troubleshooting guide.
+
+## Recommended MiniMax H3 Path
+
+Use the following configuration for MiniMax H3 on this workspace:
+
+- workflow `azureml/workflows/image_to_video_minimax_h3_api.json`
+- compute `wannd40spotpe` on `ml-vnet/subnets/aml-compute`
+- a minimal `custom_model` asset containing only the four files above
+- the `comfyui-minimax-h3-cu128` environment family
+- the profile defaults of 736x416, 56 frames, 24 fps, and batch size 1
+
+The workspace, Blob, and File private endpoints are on `ml-vnet/subnets/aml-private-endpoints`. Because workspace storage has no public data-plane access, code/model staging and artifact downloads must run from a host connected to `ml-vnet`. AzureML jobs on `wannd40spotpe` mount those inputs through private DNS.
+
 ## Recommended LTX Path
 
 For the first/last-frame LTX workflow on `wannd40spot`, the current working path is:
@@ -238,7 +259,7 @@ python azureml/register_and_submit.py \
   --stream
 ```
 
-MiniMax H3 image-to-video with native audio using an auto-staged minimal model asset:
+MiniMax H3 image-to-video with native audio using a registered minimal model asset:
 
 ```bash
 python azureml/register_and_submit.py \
@@ -246,7 +267,9 @@ python azureml/register_and_submit.py \
   --version "$VERSION" \
   --environment-id "azureml:comfyui-minimax-h3-cu128:$VERSION" \
   --code-path "azureml://datastores/workspaceblobstore/paths/$CODE_PREFIX/" \
-  --compute "$AZUREML_COMPUTE" \
+  --models-path "azureml:comfyui-minimax-h3-models:$VERSION" \
+  --models-asset-kind model \
+  --compute wannd40spotpe \
   --positive-prompt "the subject turns toward camera; audio: soft wind and synchronized footsteps" \
   --input-image-url "<signed-image-url>" \
   --input-image-filename input.png \
@@ -313,5 +336,8 @@ az ml job download \
   --resource-group sc1-ml1 \
   --workspace-name sc1ml1 \
   --name <job-name> \
+  --output-name generated \
   --download-path ./azureml-job-output
 ```
+
+The download command must run from a host with routing and private DNS access to `ml-vnet`; otherwise private workspace storage returns `AuthorizationFailure`.

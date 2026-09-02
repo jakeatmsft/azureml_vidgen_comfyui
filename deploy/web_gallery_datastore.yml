@@ -1,0 +1,6 @@
+$schema: https://azuremlschemas.azureedge.net/latest/azureBlob.schema.json
+name: webgallery
+type: azure_blob
+description: Identity-authenticated storage for web video-library outputs.
+account_name: sc1mlwebinputs168742
+container_name: web-inputs
